@@ -1,0 +1,19 @@
+[package]
+name = "fakemby"
+version = "0.1.0"
+edition = "2021"
+description = "FAKEMBY rewritten in Rust: Emby-compatible fake server backed by MacCMS source, with admin panel, local SQLite sync, TMDB matching and quality probe"
+license = "MIT"
+
+[[bin]]
+name = "fakemby"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+regex = "1"
+anyhow = "1"

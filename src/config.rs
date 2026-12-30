@@ -1,0 +1,55 @@
+//! 配置与常量：对标 Node 版 `00-config.js`。
+//!
+//! 环境变量与 Node 版同名，默认值一致，方便沿用现有部署（`.env` 不用改）。
+
+use std::env;
+use std::path::PathBuf;
+
+/// detail_cache 只留最近 1 天（Node 1.0.25 由 7 天改成 1 天）。
+pub const DETAIL_CACHE_KEEP_MS: u64 = 86_400_000;
+/// 起播详情缓存有效期（分钟），Node `PLAY_CACHE_MIN`，默认 10。
+pub const PLAY_CACHE_MIN_DEFAULT: u64 = 10;
+/// 详情缓存有效期（分钟），Node `DETAIL_CACHE_MIN`，默认 60。
+pub const DETAIL_CACHE_MIN_DEFAULT: u64 = 60;
+/// 同步间隔（分钟），Node `SYNC_INTERVAL_MIN`，默认 30。
+pub const SYNC_INTERVAL_MIN_DEFAULT: u64 = 30;
+/// 画质屏蔽默认阈值（等效宽度），Node `QUALITY_MIN_WIDTH_DEFAULT`，默认 1920。
+pub const QUALITY_MIN_WIDTH_DEFAULT: i64 = 1920;
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+pub struct Config {
+    pub version: String,
+    pub port: u16,
+    pub host: String,
+    pub data_dir: PathBuf,
+    pub panel_password: String,
+    pub token_secret: String,
+    pub server_name: String,
+    pub sync_interval_min: u64,
+    pub play_cache_min: u64,
+    pub detail_cache_min: u64,
+}
+
+impl Config {
+    pub fn from_env() -> Self {
+        let data_dir = env::var("DATA_DIR").unwrap_or_else(|_| "/opt/fakemby/data".to_string());
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            port: env_u64("PORT", 8096) as u16,
+            host: env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string()),
+            data_dir: PathBuf::from(data_dir),
+            panel_password: env::var("PANEL_PASSWORD").unwrap_or_default(),
+            token_secret: env::var("TOKEN_SECRET").unwrap_or_default(),
+            server_name: env::var("SERVER_NAME").unwrap_or_else(|_| "FAKEMBY".to_string()),
+            sync_interval_min: env_u64("SYNC_INTERVAL_MIN", SYNC_INTERVAL_MIN_DEFAULT).max(1),
+            play_cache_min: env_u64("PLAY_CACHE_MIN", PLAY_CACHE_MIN_DEFAULT),
+            detail_cache_min: env_u64("DETAIL_CACHE_MIN", DETAIL_CACHE_MIN_DEFAULT),
+        }
+    }
+}
