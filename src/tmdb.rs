@@ -65,8 +65,7 @@ fn now_ms() -> i64 {
 pub fn crypto_key(secret: &str) -> [u8; 32] {
     let params = scrypt::Params::new(14, 8, 1, 32).expect("scrypt params");
     let mut out = [0u8; 32];
-    scrypt::scrypt(secret.as_bytes(), b"fakemby-tmdb-key-v1", &params, &mut out)
-        .expect("scrypt");
+    scrypt::scrypt(secret.as_bytes(), b"fakemby-tmdb-key-v1", &params, &mut out).expect("scrypt");
     out
 }
 
@@ -114,7 +113,10 @@ static BEARER_RE: std::sync::LazyLock<Regex> =
 
 /// 去首尾空白、剥掉开头的 `Bearer `；空 key 报错。
 pub fn tmdb_key_of(k: Option<&str>) -> Result<String, TmdbError> {
-    let key = BEARER_RE.replace(k.unwrap_or("").trim(), "").trim().to_string();
+    let key = BEARER_RE
+        .replace(k.unwrap_or("").trim(), "")
+        .trim()
+        .to_string();
     if key.is_empty() {
         return Err(TmdbError::NoKey);
     }
@@ -217,10 +219,8 @@ impl TmdbClient {
                     .and_then(|v| v.trim().parse::<f64>().ok())
                     .filter(|v| *v > 0.0);
                 let wait_s = retry_after.unwrap_or(((attempt + 1) * 3) as f64);
-                tokio::time::sleep(Duration::from_millis(
-                    (wait_s * 1000.0).min(10_000.0) as u64,
-                ))
-                .await;
+                tokio::time::sleep(Duration::from_millis((wait_s * 1000.0).min(10_000.0) as u64))
+                    .await;
                 attempt += 1;
                 continue;
             }
@@ -329,8 +329,7 @@ pub fn failed_items(conn: &Connection, limit: i64) -> Vec<FailedItem> {
         Ok(rows) => rows,
         Err(_) => return Vec::new(),
     };
-    rows
-        .filter_map(|r| r.ok())
+    rows.filter_map(|r| r.ok())
         .map(|mut it| {
             if it.name.is_empty() {
                 it.name = format!("#{}", it.vod_id);
@@ -348,8 +347,7 @@ mod tests {
     use super::*;
 
     // Node 原函数生成的向量：SECRET='test-secret'，明文 'hello-tmdb-key'，IV 固定
-    const ORACLE_KEY_HEX: &str =
-        "12f616158e975b71b63417c0a7bdf34875c7dda8712516c4d9886cebde0a9d9c";
+    const ORACLE_KEY_HEX: &str = "12f616158e975b71b63417c0a7bdf34875c7dda8712516c4d9886cebde0a9d9c";
     const ORACLE_ENC: &str = "ABEiM0RVZneImaq7JLDHvi4a+ogMZSbZCbsf2KRrfbEpXka5RDsn7GFP";
 
     fn hex(bytes: &[u8]) -> String {
@@ -496,7 +494,11 @@ mod tests {
         let before = hits.load(Ordering::SeqCst);
         let err = c.get("/tv/9/season/1", &[]).await.unwrap_err();
         assert!(matches!(err, TmdbError::Status(429, _)), "{}", err);
-        assert_eq!(hits.load(Ordering::SeqCst) - before, 3, "429 应重试 2 次，共 3 次请求");
+        assert_eq!(
+            hits.load(Ordering::SeqCst) - before,
+            3,
+            "429 应重试 2 次，共 3 次请求"
+        );
     }
 
     #[tokio::test]

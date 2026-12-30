@@ -54,8 +54,16 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         for t in [
-            "items", "meta", "detail_cache", "userdata", "tmdb_matches", "users", "sessions",
-            "tmdb_failed", "quality", "full_seen",
+            "items",
+            "meta",
+            "detail_cache",
+            "userdata",
+            "tmdb_matches",
+            "users",
+            "sessions",
+            "tmdb_failed",
+            "quality",
+            "full_seen",
         ] {
             assert!(tables.contains(&t.to_string()), "缺表 {}", t);
         }

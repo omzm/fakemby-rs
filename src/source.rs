@@ -16,7 +16,8 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
+pub const UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
 pub const DEFAULT_API: &str = "https://api.changzhang.tv/api.php/provide/vod/";
 pub const DEFAULT_TTL: Duration = Duration::from_millis(300_000);
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(20_000);
@@ -166,7 +167,8 @@ fn merge_config(cfg: &mut Value, raw: &Value) {
         cfg["playRewrite"] = Value::Array(
             v.iter()
                 .filter(|r| {
-                    r.get("pattern").is_some_and(|p| !p.as_str().unwrap_or("").is_empty())
+                    r.get("pattern")
+                        .is_some_and(|p| !p.as_str().unwrap_or("").is_empty())
                         && r.get("replace").is_some()
                 })
                 .map(|r| {
@@ -239,8 +241,8 @@ impl SourceConfig {
                     .collect()
             })
             .unwrap_or_default();
-        let libraries: Vec<Library> = serde_json::from_value(cfg["libraries"].clone())
-            .unwrap_or_default();
+        let libraries: Vec<Library> =
+            serde_json::from_value(cfg["libraries"].clone()).unwrap_or_default();
         // 改写规则：配置里有就用配置的；没有且有 playDomains 时用内置 czzy 规则
         let mut rewrite_rules: Vec<RewriteRule> = Vec::new();
         if let Some(arr) = cfg["playRewrite"].as_array() {
@@ -266,9 +268,7 @@ impl SourceConfig {
                 r"^https://({})/(?:share|play)/([1-9][0-9]*)/([A-Za-z0-9_-]{{1,64}})(?:/index\.m3u8)?/?(?:[?#].*)?$",
                 host_re
             );
-            if let Some(rule) =
-                compile_rule(&pattern, "https://$1/play/$2/$3/index.m3u8", "i")
-            {
+            if let Some(rule) = compile_rule(&pattern, "https://$1/play/$2/$3/index.m3u8", "i") {
                 rewrite_rules.push(rule);
             }
         }
@@ -684,10 +684,10 @@ impl SourceClient {
             anyhow::bail!("czzy HTTP {}", res.status().as_u16());
         }
         let data: Value = res.json().await?;
-        let code_ok = data
-            .get("code")
-            .and_then(|c| c.as_i64().or_else(|| c.as_str().and_then(|s| s.parse().ok())))
-            == Some(1);
+        let code_ok = data.get("code").and_then(|c| {
+            c.as_i64()
+                .or_else(|| c.as_str().and_then(|s| s.parse().ok()))
+        }) == Some(1);
         if !code_ok || !data.get("list").is_some_and(|l| l.is_array()) {
             anyhow::bail!("czzy bad payload");
         }
@@ -717,7 +717,10 @@ mod tests {
             "https://svip11.czzyplay.com/play/2385/abc123/index.m3u8"
         );
         assert_eq!(
-            share_to_play("https://svip11.czzyplay.com/play/2385/abc123/index.m3u8", &rules),
+            share_to_play(
+                "https://svip11.czzyplay.com/play/2385/abc123/index.m3u8",
+                &rules
+            ),
             "https://svip11.czzyplay.com/play/2385/abc123/index.m3u8"
         );
         assert_eq!(
@@ -842,7 +845,10 @@ mod tests {
     #[test]
     fn encode_uri_component_matches_js() {
         assert_eq!(encode_uri_component("a b&c=d"), "a%20b%26c%3Dd");
-        assert_eq!(encode_uri_component("超级飞侠"), "%E8%B6%85%E7%BA%A7%E9%A3%9E%E4%BE%A0");
+        assert_eq!(
+            encode_uri_component("超级飞侠"),
+            "%E8%B6%85%E7%BA%A7%E9%A3%9E%E4%BE%A0"
+        );
         assert_eq!(encode_uri_component("abc-_.!~*'()"), "abc-_.!~*'()");
     }
 
@@ -860,10 +866,7 @@ mod tests {
                 async move {
                     let n = hits2.fetch_add(1, Ordering::SeqCst);
                     if n == 0 {
-                        (
-                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            "boom",
-                        )
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom")
                     } else {
                         (
                             axum::http::StatusCode::OK,

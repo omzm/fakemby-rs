@@ -46,7 +46,10 @@ async fn main() -> anyhow::Result<()> {
     }
     let app = http::router(cfg.version.clone());
     let addr = SocketAddr::new(cfg.host.parse()?, cfg.port);
-    println!("FAKEMBY listening on {} version={} panel=on", addr, cfg.version);
+    println!(
+        "FAKEMBY listening on {} version={} panel=on",
+        addr, cfg.version
+    );
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())

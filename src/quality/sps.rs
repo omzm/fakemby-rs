@@ -52,9 +52,7 @@ impl<'a> BitReader<'a> {
 const PROFILES: &[u32] = &[
     66, 77, 88, 100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135,
 ];
-const CHROMA_PROFILES: &[u32] = &[
-    100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135,
-];
+const CHROMA_PROFILES: &[u32] = &[100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135];
 
 pub fn parse_sps_resolution(buf: &[u8]) -> Option<(u32, u32)> {
     // 去仿真预防字节：0x000003 → 0x0000
@@ -149,13 +147,7 @@ pub fn parse_sps_resolution(buf: &[u8]) -> Option<(u32, u32)> {
     };
     let width = w_mbs * 16 - (crop_l + crop_r) * cu_x;
     let height = (2 - frame_only) * h_map * 16 - (crop_t + crop_b) * cu_y;
-    if width == 0
-        || height == 0
-        || width < 176
-        || height < 144
-        || width > 8192
-        || height > 8192
-    {
+    if width == 0 || height == 0 || width < 176 || height < 144 || width > 8192 || height > 8192 {
         return None;
     }
     Some((width, height))

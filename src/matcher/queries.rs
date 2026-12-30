@@ -47,8 +47,7 @@ const TITLE_ALIASES: &[Alias] = &[
 
 static ZHI_TAIL_DIGITS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s*[0-9]+\s*(?:ova)?\s*$").unwrap());
-static SUB_SPLIT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s*/\s*").unwrap());
+static SUB_SPLIT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*/\s*").unwrap());
 
 /// 为一次 TMDB 搜索生成候选查询（按优先级排序、按原文去重）。
 pub fn search_queries(name: &str, sub: Option<&str>, media_type: MediaType) -> Vec<SearchQuery> {
@@ -150,7 +149,11 @@ mod tests {
     #[test]
     fn queries_movie_no_series_fallback() {
         let q = qs("变形金刚5：最后的骑士", MediaType::Movie);
-        assert!(!q.contains(&"变形金刚".to_string()), "电影不应切掉部数：{:?}", q);
+        assert!(
+            !q.contains(&"变形金刚".to_string()),
+            "电影不应切掉部数：{:?}",
+            q
+        );
         assert_eq!(q, vec!["变形金刚5最后的骑士", "变形金刚5：最后的骑士"]);
     }
 

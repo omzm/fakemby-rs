@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 pub fn router(version: String) -> Router {
     Router::new().route(
         "/panel/api/version",
-        axum::routing::get(move || async move {
-            Json(json!({ "version": version })) as Json<Value>
-        }),
+        axum::routing::get(
+            move || async move { Json(json!({ "version": version })) as Json<Value> },
+        ),
     )
 }

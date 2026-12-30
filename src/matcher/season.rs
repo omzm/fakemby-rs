@@ -47,14 +47,11 @@ pub fn season_num(s: &str) -> u32 {
     1
 }
 
-static SEASON_MARK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"第\s*([0-9]+|[一二三四五六七八九十]+)\s*[季部篇期章]").unwrap()
-});
-static ZHI_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"([0-9]+|[一二三四五六七八九十]+)\s*之").unwrap()
-});
-static SEQUEL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(续篇|后篇|前篇)\s*$").unwrap());
+static SEASON_MARK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"第\s*([0-9]+|[一二三四五六七八九十]+)\s*[季部篇期章]").unwrap());
+static ZHI_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([0-9]+|[一二三四五六七八九十]+)\s*之").unwrap());
+static SEQUEL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(续篇|后篇|前篇)\s*$").unwrap());
 static BARE_TAIL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)([^0-9].*?)([0-9]+)\s*(?:ova)?\s*$").unwrap());
 

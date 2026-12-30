@@ -85,7 +85,12 @@ pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
              DROP TABLE userdata; ALTER TABLE userdata_v2 RENAME TO userdata;",
         )?;
     }
-    add_column_if_missing(conn, "items", "score", "ALTER TABLE items ADD COLUMN score REAL")?;
+    add_column_if_missing(
+        conn,
+        "items",
+        "score",
+        "ALTER TABLE items ADD COLUMN score REAL",
+    )?;
     add_column_if_missing(
         conn,
         "quality",
@@ -119,7 +124,10 @@ pub fn migrate(conn: &Connection) -> anyhow::Result<()> {
         let mut need_rebuild = indexed != item_count;
         if !need_rebuild
             && conn
-                .execute("INSERT INTO items_fts(items_fts) VALUES('integrity-check')", [])
+                .execute(
+                    "INSERT INTO items_fts(items_fts) VALUES('integrity-check')",
+                    [],
+                )
                 .is_err()
         {
             need_rebuild = true;
