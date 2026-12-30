@@ -31,6 +31,7 @@ COOKIE_JAR=/tmp/fakemby-rs-smoke-cookies.txt
 rm -f "$COOKIE_JAR"
 check "panel login" "curl -sf -c $COOKIE_JAR -X POST $BASE/panel/api/login -H 'Content-Type: application/json' -d '{\"password\":\"testpassword123\"}' | grep -q '\"ok\":true'"
 check "panel status authed" "curl -sf -b $COOKIE_JAR $BASE/panel/api/status | grep -q '\"version\"'"
+check "panel sessions items key" "curl -sf -b $COOKIE_JAR $BASE/panel/api/sessions | grep -q '\"items\"'"
 check "panel today empty" "curl -sf -b $COOKIE_JAR '$BASE/panel/api/today' | grep -q '\"total\":0'"
 check "emby unauth 401" "curl -s -o /dev/null -w '%{http_code}' $BASE/Users | grep -q 401"
 check "emby views with panel cookie" "curl -sf -b $COOKIE_JAR $BASE/Users/panel/Views | grep -q 'CollectionFolder'"

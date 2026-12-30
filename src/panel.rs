@@ -694,8 +694,9 @@ pub async fn update(State(state): State<Arc<AppState>>) -> ApiResult {
 // ---------------- 会话与用户 ----------------
 
 pub async fn sessions(State(state): State<Arc<AppState>>) -> ApiResult {
+    // 与 Node 版 `{ items: listSessions() }` 同形；前端 `openDevices()` 只读 `d.items`。
     Ok(json_ok(
-        json!({ "sessions": users::list_sessions(&state.db, None) }),
+        json!({ "items": users::list_sessions(&state.db, None) }),
     ))
 }
 

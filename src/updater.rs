@@ -47,10 +47,26 @@ impl UpdateState {
     pub fn public_snapshot(&self, current: &str) -> Value {
         let latest = self.latest.clone().unwrap_or_else(|| current.to_string());
         let update_available = compare_versions(&latest, current) > 0;
+        // 前端 `renderUpdateCard()` 只认 `available`/`checkError`/`ok`/`message`/
+        // `percent`/`log` 这组键（Node 版快照的键名）；`updateAvailable`/`done`/
+        // `error` 是 Rust 内部名，面板读不到就会一直不显示“立即更新”按钮。
+        let ok = if self.done {
+            Value::Bool(true)
+        } else if !self.error.is_empty() {
+            Value::Bool(false)
+        } else {
+            Value::Null
+        };
         json!({
             "current": current,
             "latest": latest,
             "updateAvailable": update_available,
+            "available": update_available,
+            "checkError": self.error,
+            "ok": ok,
+            "message": "",
+            "percent": 0,
+            "log": [],
             "checking": self.checking,
             "running": self.running,
             "done": self.done,

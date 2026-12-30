@@ -178,6 +178,9 @@ pub fn vod_item(
 ) -> Value {
     let mut item = base_item(v, server_id);
     let id = format!("czzy-vod-{}", v.vod_id.unwrap_or(0));
+    // Node 版 `{...baseItem(vod), Id: id, ...}`：Id 是 Emby 客户端（Rex）点开
+    // 详情/季/集/起播的唯一凭据，漏了它列表里的条目就点不开。
+    item["Id"] = json!(id);
     let movie = is_movie(v, cfg);
     item["Type"] = Value::from(if movie { "Movie" } else { "Series" });
     item["MediaType"] = Value::from("Video");

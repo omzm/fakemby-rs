@@ -721,8 +721,8 @@ async fn latest(
             &uid,
             true,
         );
-        let total = items.len() as i64;
-        return json_ok(emby::query_result(items, total, 0));
+        // 与 Node 版一致：Latest 直接返回裸数组，不是 query_result 字典。
+        return json_ok(Value::Array(items));
     }
     let mut fields: Vec<(String, String)> = vec![("ac".to_string(), "videolist".to_string())];
     if let Some(t) = lib_type {
@@ -745,8 +745,8 @@ async fn latest(
             )
         })
         .collect();
-    let total = items.len() as i64;
-    json_ok(emby::query_result(items, total, 0))
+    // 与 Node 版一致：Latest 直接返回裸数组，不是 query_result 字典。
+    json_ok(Value::Array(items))
 }
 
 async fn resume(

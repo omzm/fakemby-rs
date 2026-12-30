@@ -54,13 +54,15 @@ COOKIE_JAR=/tmp/fakemby-rs-smoke2-cookies.txt
 rm -f "$COOKIE_JAR"
 curl -sf -c "$COOKIE_JAR" -X POST "$BASE/panel/api/login" -H 'Content-Type: application/json' -d '{"password":"testpassword123"}' >/dev/null
 check "items total 2 (seasons merged)" "curl -sf -b $COOKIE_JAR '$BASE/Users/panel/Items?IncludeItemTypes=Series&ParentId=czzy-lib-2' | grep -q '\"TotalRecordCount\":1'"
+check "items have Id (vod_item)" "curl -sf -b $COOKIE_JAR '$BASE/Users/panel/Items?IncludeItemTypes=Series&ParentId=czzy-lib-2' | grep -q '\"Id\":\"czzy-vod-2\"'"
+check "latest is bare list" "curl -sf -b $COOKIE_JAR '$BASE/Users/panel/Items/Latest?ParentId=czzy-lib-2&Limit=10' | head -c 1 | grep -q '^\['"
 check "items search" "curl -sf -b $COOKIE_JAR '$BASE/Users/panel/Items?SearchTerm=%E9%80%9F%E5%BA%A6' | grep -q '速度与激情'"
 check "series detail merged name" "curl -sf -b $COOKIE_JAR $BASE/Users/panel/Items/czzy-vod-2 | grep -q '\"Name\":\"超级飞侠\"'"
 check "series detail childcount 2" "curl -sf -b $COOKIE_JAR $BASE/Users/panel/Items/czzy-vod-2 | grep -q '\"ChildCount\":2'"
 check "seasons list 2" "curl -sf -b $COOKIE_JAR $BASE/Shows/czzy-vod-2/Seasons | grep -q '\"TotalRecordCount\":2'"
 check "season 17 name" "curl -sf -b $COOKIE_JAR $BASE/Shows/czzy-vod-2/Seasons | grep -q '第 17 季'"
-# 最新列表按库合并：S17+S18 是同一系列，只出一条，TotalRecordCount=1
-check "latest 1 (seasons merged)" "curl -sf -b $COOKIE_JAR '$BASE/Users/panel/Items/Latest?ParentId=czzy-lib-2&Limit=10' | grep -q '\"TotalRecordCount\":1'"
+# 最新列表按库合并：S17+S18 是同一系列，只出一条；Node 版 Latest 是裸数组
+check "latest 1 (seasons merged)" "curl -sf -b $COOKIE_JAR '$BASE/Users/panel/Items/Latest?ParentId=czzy-lib-2&Limit=10' | python3 -c \"import json,sys; d=json.load(sys.stdin); assert isinstance(d, list) and len(d)==1 and d[0]['Name']=='超级飞侠', d\""
 check "panel today 3" "curl -sf -b $COOKIE_JAR '$BASE/panel/api/today' | grep -q '\"total\":3'"
 check "panel tmdb status matched 2" "curl -sf -b $COOKIE_JAR $BASE/panel/api/status | grep -q '\"matched\":2'"
 check "panel item detail" "curl -sf -b $COOKIE_JAR $BASE/panel/api/item/2 | grep -q '\"vodId\":2'"
