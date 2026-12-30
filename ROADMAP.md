@@ -32,6 +32,26 @@ Rust 版与 Node 版共用同一 SQLite 库与同一面板前端，只换服务�
 
 ## 上线前必做
 
-- [ ] 对线上 `czzy.db` 快照跑全量回归：匹配数、画质统计、今日入库与 Node 版一致
+- [x] 对线上 `czzy.db` 快照跑全量回归：匹配数、画质统计、今日入库与 Node 版一致
+      （2026-12-31 04:20 快照验证通过：items 88,226、已匹配 76,944、已探 88,207、
+      已屏蔽 34,683，四项与 Node 线上完全一致；「今日入库」Rust 35 vs Node 4
+      是时区口径差：回归机是 UTC，Node 服务器是 CST，SQL 按各自时区核对均一致）
 - [ ] 与 Rex 实测：季聚合、特别季、起播
 - [ ] 切换方案：停 Node 服务 → 起 Rust 二进制（同端口 8096、同数据目录）→ 验证 → 回滚只需换回 Node 服务
+      （2026-12-31 用户选了先在 1 号机并行跑着测，不切域名，切换暂缓）
+
+## 部署（1 号机并行实例）
+
+- 2026-12-31 04:37 已在 1 号机（188.239.20.105，Ubuntu 20.04）并行跑起：
+  `/opt/fakemby-rs/`，systemd 服务 `fakemby-rs.service`（见仓库内同名文件），
+  端口 8096，库为 04:19 快照的拷贝，`.env` 从 2 号机生产环境复制
+  （DATA_DIR/PORT/HOST/TRUST_PROXY 已按 1 号机改过），`ufw allow 8096/tcp` 已开。
+  访问：`http://188.239.20.105:8096`，面板密码与 2 号机相同。
+  实测内存约 27MB（Node 版约 241MB），启动同步增量 0 增 1 改。
+- 必须是 musl 静态版：本机编的 glibc 版要 glibc 2.39 + libssl.so.3，
+  1 号机是 glibc 2.31 + OpenSSL 1.1，起不来（exit 127）。
+  构建：`rustup target add x86_64-unknown-linux-musl`，
+  `cargo build --release --target x86_64-unknown-linux-musl`，
+  产物 `target/x86_64-unknown-linux-musl/release/fakemby`（13.8MB，`ldd` 报 statically linked）。
+  另须 `reqwest` 关默认 TLS：`default-features = false`，只留 `rustls-tls`，
+  否则默认的 native-tls 还会链 libssl.so.3。
