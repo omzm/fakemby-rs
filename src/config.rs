@@ -37,6 +37,27 @@ pub struct Config {
 }
 
 impl Config {
+    /// TMDB key 加密口令：`TOKEN_SECRET`，未设时用 `fakemby:<面板密码>:<服务器名>`。
+    pub fn secret(&self) -> String {
+        if !self.token_secret.is_empty() {
+            self.token_secret.clone()
+        } else {
+            format!("fakemby:{}:{}", self.panel_password, self.server_name)
+        }
+    }
+
+    /// 源站 API 地址：`SOURCE_API` / `CZZY_API`，默认 changzhang。
+    pub fn source_api(&self) -> String {
+        env::var("SOURCE_API")
+            .or_else(|_| env::var("CZZY_API"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim_end_matches('?').to_string())
+            .unwrap_or_else(|| crate::source::DEFAULT_API.to_string())
+    }
+}
+
+impl Config {
     pub fn from_env() -> Self {
         let data_dir = env::var("DATA_DIR").unwrap_or_else(|_| "/opt/fakemby/data".to_string());
         Self {
