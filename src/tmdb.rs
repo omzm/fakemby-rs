@@ -17,6 +17,7 @@ use base64::Engine;
 use rand::RngCore;
 use regex::Regex;
 use rusqlite::Connection;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -53,6 +54,12 @@ impl fmt::Display for TmdbError {
 }
 
 impl std::error::Error for TmdbError {}
+
+impl From<anyhow::Error> for TmdbError {
+    fn from(e: anyhow::Error) -> Self {
+        TmdbError::Network(e.to_string())
+    }
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -160,6 +167,10 @@ pub struct TmdbClient {
 }
 
 impl TmdbClient {
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     pub fn new(base: String, key: String) -> Result<Self, TmdbError> {
         let key = tmdb_key_of(Some(&key))?;
         let http = reqwest::Client::builder()
@@ -300,6 +311,7 @@ pub fn failed_count(conn: &Connection) -> i64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Serialize)]
 pub struct FailedItem {
     pub vod_id: i64,
     pub name: String,

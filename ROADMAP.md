@@ -17,7 +17,7 @@ Rust 版与 Node 版共用同一 SQLite 库与同一面板前端，只换服务�
 - [ ] `source`：MacCMS `videolist` 抓取、`episodesOf` / `isMovie` / `shareToPlay`
 - [ ] `tmdb`：`tmdbGet`（Bearer / `api_key`）、key 的 AES-256-GCM 存储、季年份缓存（404 → `None` 三态）
 - [ ] `matcher` 剩余：自动匹配编排（季存在性检查、剧集跨度兜底、别名表、缩短查询、按季分条目）
-- [ ] `sync`：全量/增量、断点续跑、每日统计、`detail_cache` 1 天清理
+- [x] `sync`：全量/增量、断点续跑、每日统计、`detail_cache` 1 天清理
 - [ ] `query`：列表查询、画质过滤谓词、FTS/LIKE 搜索
 - [ ] `emby`：`/Shows` / `/Seasons` / `/Episodes` / `/Items`、季聚合、综艺集号日期映射
 - [ ] `playback`：播放源解析、详情缓存、源站抖动退回旧缓存
