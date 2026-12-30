@@ -179,7 +179,10 @@ impl TmdbClient {
     pub async fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, TmdbError> {
         let mut attempt = 0;
         loop {
-            let mut all_params: Vec<(&str, &str)> = params.to_vec();
+            let mut all_params: Vec<(String, String)> = params
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
             let mut url = format!("{}{}", self.base, path);
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(
@@ -193,7 +196,7 @@ impl TmdbClient {
                         .map_err(|e| TmdbError::Network(e.to_string()))?,
                 );
             } else {
-                all_params.push(("api_key", &self.key));
+                all_params.push(("api_key".to_string(), self.key.clone()));
             }
             let qs = build_query(&all_params);
             if !qs.is_empty() {

@@ -231,7 +231,7 @@ impl SourceConfig {
         Self::from_json(&cfg)
     }
 
-    fn from_json(cfg: &Value) -> Self {
+    pub(crate) fn from_json(cfg: &Value) -> Self {
         let referer = cfg["referer"].as_str().unwrap_or("").to_string();
         let play_domains: Vec<String> = cfg["playDomains"]
             .as_array()
@@ -598,7 +598,7 @@ pub fn encode_uri_component(s: &str) -> String {
 }
 
 /// 按 `encodeURIComponent(k)=encodeURIComponent(v)` 拼查询串，空值跳过。
-pub fn build_query(fields: &[(&str, &str)]) -> String {
+pub fn build_query(fields: &[(String, String)]) -> String {
     fields
         .iter()
         .filter(|(_, v)| !v.is_empty())
@@ -633,12 +633,12 @@ impl SourceClient {
     /// `ttl` 为 0 不缓存；返回的 JSON 须 `code==1` 且 `list` 是数组。
     pub async fn czzy(
         &self,
-        fields: &[(&str, &str)],
+        fields: Vec<(String, String)>,
         ttl: Duration,
         timeout: Duration,
         attempts: usize,
     ) -> anyhow::Result<Value> {
-        let qs = build_query(fields);
+        let qs = build_query(&fields);
         let key = qs.clone();
         if !ttl.is_zero() {
             if let Some((at, data)) = self.cache.lock().unwrap().get(&key) {
@@ -886,7 +886,10 @@ mod tests {
         // 第一次 500、第二次成功：重试生效
         let data = client
             .czzy(
-                &[("ac", "videolist"), ("pg", "1")],
+                vec![
+                    ("ac".to_string(), "videolist".to_string()),
+                    ("pg".to_string(), "1".to_string()),
+                ],
                 Duration::from_secs(300),
                 Duration::from_secs(5),
                 3,
@@ -898,7 +901,10 @@ mod tests {
         // 第二次走缓存，不再发请求
         let data2 = client
             .czzy(
-                &[("ac", "videolist"), ("pg", "1")],
+                vec![
+                    ("ac".to_string(), "videolist".to_string()),
+                    ("pg".to_string(), "1".to_string()),
+                ],
                 Duration::from_secs(300),
                 Duration::from_secs(5),
                 3,
@@ -925,7 +931,7 @@ mod tests {
         );
         let err = client
             .czzy(
-                &[("ac", "videolist")],
+                vec![("ac".to_string(), "videolist".to_string())],
                 Duration::ZERO,
                 Duration::from_secs(5),
                 1,
