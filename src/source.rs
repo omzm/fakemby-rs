@@ -9,7 +9,7 @@
 
 use crate::matcher::normalize::clean;
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -77,6 +77,8 @@ pub struct SourceConfig {
     pub fallback_parent_types: HashMap<i32, i32>,
     /// 电影库的 type 集合。
     pub movie_types: Vec<i32>,
+    /// 子分类表：父库 → [(子分类 type, 名字)]（`/Genres` 用）。
+    pub subgenres: HashMap<i32, Vec<(i32, String)>>,
 }
 
 fn origin_of(url: &str) -> Option<String> {
@@ -279,20 +281,29 @@ impl SourceConfig {
                 fallback_parent_types.insert(l.type_id, l.type_id);
             }
         }
+        let mut subgenres: HashMap<i32, Vec<(i32, String)>> = HashMap::new();
         if let Some(subs) = cfg["subgenres"].as_object() {
             for (parent, entries) in subs {
                 let parent: i32 = parent.parse().unwrap_or(0);
                 if let Some(arr) = entries.as_array() {
                     for e in arr {
-                        let sub = e
-                            .as_array()
-                            .and_then(|a| a.first())
-                            .and_then(|v| v.as_i64())
-                            .map(|v| v as i32)
-                            .or_else(|| e.as_i64().map(|v| v as i32));
+                        let (sub, name) = if let Some(a) = e.as_array() {
+                            (
+                                a.first().and_then(|v| v.as_i64()).map(|v| v as i32),
+                                a.get(1)
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_default(),
+                            )
+                        } else {
+                            (e.as_i64().map(|v| v as i32), String::new())
+                        };
                         if let Some(sub) = sub {
                             if sub > 0 && !fallback_parent_types.contains_key(&sub) {
                                 fallback_parent_types.insert(sub, parent);
+                            }
+                            if sub > 0 {
+                                subgenres.entry(parent).or_default().push((sub, name));
                             }
                         }
                     }
@@ -308,6 +319,7 @@ impl SourceConfig {
             referer,
             play_domains,
             rewrite_rules,
+            subgenres,
             libraries,
             fallback_parent_types,
             movie_types,
@@ -316,7 +328,7 @@ impl SourceConfig {
 }
 
 /// 源站条目（MacCMS `videolist` 的一项，也是 `items.json` 的内容）。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Vod {
     #[serde(default, deserialize_with = "de_opt_i64")]
     pub vod_id: Option<i64>,
@@ -324,6 +336,8 @@ pub struct Vod {
     pub vod_name: Option<String>,
     #[serde(default)]
     pub vod_sub: Option<String>,
+    #[serde(default)]
+    pub vod_en: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub vod_year: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
@@ -333,6 +347,38 @@ pub struct Vod {
     #[serde(default, deserialize_with = "de_opt_i64")]
     pub type_id_1: Option<i64>,
     #[serde(default)]
+    pub type_name: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub vod_time: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub vod_time_add: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_f64")]
+    pub vod_score: Option<f64>,
+    #[serde(default)]
+    pub vod_class: Option<String>,
+    #[serde(default)]
+    pub vod_actor: Option<String>,
+    #[serde(default)]
+    pub vod_director: Option<String>,
+    #[serde(default)]
+    pub vod_area: Option<String>,
+    #[serde(default)]
+    pub vod_lang: Option<String>,
+    #[serde(default)]
+    pub vod_pic: Option<String>,
+    #[serde(default)]
+    pub vod_pic_slide: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub vod_douban_id: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64")]
+    pub vod_isend: Option<i64>,
+    #[serde(default)]
+    pub vod_remarks: Option<String>,
+    #[serde(default)]
+    pub vod_blurb: Option<String>,
+    #[serde(default)]
+    pub vod_content: Option<String>,
+    #[serde(default)]
     pub vod_play_from: Option<String>,
     #[serde(default)]
     pub vod_play_url: Option<String>,
@@ -340,6 +386,42 @@ pub struct Vod {
     pub vod_serial: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub vod_total: Option<String>,
+    /// 入库时间（毫秒），Node 版 `rowToVod` 的 `_first_seen_at`；
+    /// 不进存库 JSON（`trim_vod` 白名单里没有它）。
+    #[serde(default, rename = "_first_seen_at", skip_serializing)]
+    pub first_seen_at: i64,
+}
+
+impl Vod {
+    /// 年份前 4 位数字。
+    pub fn year_num(&self) -> i64 {
+        year_of_vod_value(&self.vod_year)
+    }
+}
+
+/// `vod_year` 前 4 字符转数字（Node 版 `Number(String(vod_year).slice(0,4))`）。
+pub fn year_of_vod_value(year: &Option<String>) -> i64 {
+    let y = year.as_deref().unwrap_or("");
+    y.chars()
+        .take(4)
+        .collect::<String>()
+        .trim()
+        .parse::<i64>()
+        .unwrap_or(0)
+}
+
+fn de_opt_f64<'de, D>(d: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(match v {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        Some(Value::Bool(b)) => Some(b as i64 as f64),
+        _ => None,
+    })
 }
 
 fn de_opt_i64<'de, D>(d: D) -> Result<Option<i64>, D::Error>

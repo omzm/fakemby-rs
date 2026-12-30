@@ -25,7 +25,7 @@ use super::normalize::{base_title, clean, norm_title, series_title};
 use super::queries::search_queries;
 use super::score::{title_score, year_of};
 use super::season::{has_season_marker, season_of, title_season};
-use crate::db;
+use crate::db::{self, Db};
 use crate::source::{is_movie, MediaType, SourceConfig, Vod};
 use crate::tmdb::{self, TmdbClient, TmdbError};
 use chrono::{Local, NaiveDate};
@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 
 /// 标题分阈值：低于此的候选直接滤掉。
@@ -123,6 +123,25 @@ pub struct FullState {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub error: String,
+    /// 本页缓冲（单步驱动用，不序列化）。
+    #[serde(skip)]
+    pub page: Vec<(i64, i64, String)>,
+    #[serde(skip)]
+    pub page_pos: usize,
+}
+
+/// 单步驱动的返回值：调用方（后台任务）在每次 `step_*` 后放锁，
+/// `DidApi` 时 sleep `delay_ms` 再继续，`Skipped` 直接继续。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopStep {
+    /// 本轮跑完（游标走到头 / 列表为空）
+    Done,
+    /// 被要求停止
+    Stopped,
+    /// 处理了一行，且调了 TMDB
+    DidApi,
+    /// 处理了一行，未调 API（已匹配）
+    Skipped,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -135,6 +154,10 @@ pub struct IncState {
     pub failed: i64,
     pub last_run_at: Option<String>,
     pub error: String,
+    #[serde(skip)]
+    pub page: Vec<(i64, i64, String)>,
+    #[serde(skip)]
+    pub page_pos: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -149,6 +172,11 @@ pub struct RetryState {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub error: String,
+    /// 开始时快照的失败 id 列表（只跑一遍）。
+    #[serde(skip)]
+    pub ids: Vec<i64>,
+    #[serde(skip)]
+    pub pos: usize,
 }
 
 /// `match_vod` 的选项。
@@ -190,7 +218,7 @@ pub struct Matcher {
 
 impl Matcher {
     /// 从环境变量与 meta 恢复状态；`tmdb_matches` 全量读进内存映射。
-    pub fn new(conn: &Connection, cfg: SourceConfig, secret: String) -> Self {
+    pub fn new(db: &Db, cfg: SourceConfig, secret: String) -> Self {
         let key_env = std::env::var("TMDB_API_KEY")
             .unwrap_or_default()
             .trim()
@@ -203,7 +231,7 @@ impl Matcher {
             .map(|v| v.max(120))
             .unwrap_or(320);
         let stored = if key_env.is_empty() {
-            tmdb::load_stored_tmdb_key(conn, &secret)
+            tmdb::load_stored_tmdb_key(db, &secret)
         } else {
             key_env.clone()
         };
@@ -213,7 +241,7 @@ impl Matcher {
             TmdbClient::new(base.clone(), stored).ok()
         };
         let mut m = Self {
-            enabled: db::meta_get(conn, "tmdb_enabled").as_deref() == Some("1"),
+            enabled: db::meta_get(db, "tmdb_enabled").as_deref() == Some("1"),
             key_from_env: !key_env.is_empty(),
             base,
             delay_ms,
@@ -227,8 +255,8 @@ impl Matcher {
             airdate_cache: HashMap::new(),
             in_flight: tokio::sync::Mutex::new(HashMap::new()),
             full: FullState {
-                started: db::meta_get(conn, "tmdb_full_started").as_deref() == Some("1"),
-                done: db::meta_get(conn, "tmdb_full_done").as_deref() == Some("1"),
+                started: db::meta_get(db, "tmdb_full_started").as_deref() == Some("1"),
+                done: db::meta_get(db, "tmdb_full_done").as_deref() == Some("1"),
                 ..Default::default()
             },
             full_cursor: None,
@@ -236,13 +264,16 @@ impl Matcher {
             inc_cursor: None,
             retry: RetryState::default(),
         };
-        m.full_cursor = db::meta_get(conn, "tmdb_full_cursor")
+        m.full_cursor = db::meta_get(db, "tmdb_full_cursor")
             .and_then(|s| serde_json::from_str::<Cursor>(&s).ok())
             .filter(|c| c.first_seen >= 0 && c.vod_id > 0);
         m.full.has_cursor = m.full_cursor.is_some();
-        m.inc_cursor = read_inc_cursor(conn);
+        m.inc_cursor = read_inc_cursor(db);
         m.inc.since = m.inc_cursor.map(|c| c.first_seen).unwrap_or(0);
-        m.load_map(conn);
+        {
+            let conn = db.lock();
+            m.load_map(&conn);
+        }
         m
     }
 
@@ -312,6 +343,11 @@ impl Matcher {
             .ok_or_else(|| status_err(400, "请先填写 TMDB API Key"))
     }
 
+    /// 面板海报等直接调用 TMDB 的地方用（不经过匹配器状态）。
+    pub fn tmdb_client(&self) -> Option<&TmdbClient> {
+        self.client.as_ref()
+    }
+
     /// 参与匹配的库类型（`tmdb !== false` 的库）。
     pub fn eligible_types(&self) -> Vec<i32> {
         let types: Vec<i32> = self
@@ -340,7 +376,8 @@ impl Matcher {
         )
     }
 
-    pub fn eligible_count(&self, conn: &Connection) -> i64 {
+    pub fn eligible_count(&self, db: &Db) -> i64 {
+        let conn = db.lock();
         conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM items WHERE type_id_1 {}",
@@ -352,7 +389,8 @@ impl Matcher {
         .unwrap_or(0)
     }
 
-    pub fn matched_count(&self, conn: &Connection) -> i64 {
+    pub fn matched_count(&self, db: &Db) -> i64 {
+        let conn = db.lock();
         conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM tmdb_matches m JOIN items i ON i.vod_id=m.vod_id WHERE i.type_id_1 {}",
@@ -364,7 +402,8 @@ impl Matcher {
         .unwrap_or(0)
     }
 
-    pub fn matched_today_count(&self, conn: &Connection) -> i64 {
+    pub fn matched_today_count(&self, db: &Db) -> i64 {
+        let conn = db.lock();
         conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM tmdb_matches m JOIN items i ON i.vod_id=m.vod_id WHERE i.type_id_1 {} AND m.matched_at >= ?1",
@@ -377,16 +416,16 @@ impl Matcher {
     }
 
     /// 面板用的匹配状态。
-    pub fn status(&self, conn: &Connection) -> Value {
+    pub fn status(&self, db: &Db) -> Value {
         serde_json::json!({
             "enabled": self.enabled,
             "keySet": self.client.is_some(),
             "keyFromEnv": self.key_from_env,
-            "eligible": self.eligible_count(conn),
-            "matched": self.matched_count(conn),
-            "matchedToday": self.matched_today_count(conn),
-            "failedCount": tmdb::failed_count(conn),
-            "failedItems": tmdb::failed_items(conn, 20),
+            "eligible": self.eligible_count(db),
+            "matched": self.matched_count(db),
+            "matchedToday": self.matched_today_count(db),
+            "failedCount": tmdb::failed_count(db),
+            "failedItems": tmdb::failed_items(db, 20),
             "retry": self.retry,
             "full": {
                 "running": self.full.running, "stopRequested": self.full.stop_requested,
@@ -419,31 +458,33 @@ impl Matcher {
     }
 
     /// 校验后加密保存 key（旧版明文一并删除），并装上客户端；空 key 返回 false。
-    pub async fn save_key(&mut self, conn: &mut Connection, key: &str) -> Result<bool, TmdbError> {
+    pub async fn save_key(&mut self, db: &Db, key: &str) -> Result<bool, TmdbError> {
         let k = match tmdb::tmdb_key_of(Some(key)) {
             Ok(k) => k,
             Err(_) => return Ok(false),
         };
         self.validate_key(&k).await?;
         let enc = tmdb::encrypt_meta_secret(&k, &self.secret)?;
-        db::meta_set(conn, "tmdb_api_key_enc", &enc)?;
-        let _ = conn.execute("DELETE FROM meta WHERE key='tmdb_api_key'", []);
+        db::meta_set(db, "tmdb_api_key_enc", &enc)?;
+        let _ = db
+            .lock()
+            .execute("DELETE FROM meta WHERE key='tmdb_api_key'", []);
         self.client = TmdbClient::new(self.base.clone(), k).ok();
         Ok(true)
     }
 
-    /// 开关匹配：开时校验 key、初始化增量游标、标记全量待跑（调用方驱动 `run_full`）；
+    /// 开关匹配：开时校验 key、初始化增量游标、标记全量待跑（调用方驱动 `step_full`）；
     /// 关时只停循环。
     pub async fn set_enabled(
         &mut self,
-        conn: &mut Connection,
+        db: &Db,
         enabled: bool,
         key: Option<&str>,
     ) -> Result<Value, TmdbError> {
         if enabled {
             if let Some(k) = key {
                 if !k.trim().is_empty() {
-                    self.save_key(conn, k).await?;
+                    self.save_key(db, k).await?;
                 }
             }
             if self.client.is_none() {
@@ -456,29 +497,29 @@ impl Matcher {
                 .unwrap_or_default();
             self.validate_key(&k).await?;
             self.enabled = true;
-            db::meta_set(conn, "tmdb_enabled", "1")?;
+            db::meta_set(db, "tmdb_enabled", "1")?;
             if self.inc_cursor.is_none() {
                 let cursor = Cursor {
                     first_seen: now_ms(),
                     vod_id: 0,
                 };
-                self.set_inc_cursor(conn, cursor);
+                self.set_inc_cursor(db, cursor);
             }
             if !self.full.started && !self.full.done {
-                self.start_full(conn, false)?;
+                self.start_full(db, false)?;
             }
         } else {
             self.enabled = false;
-            db::meta_set(conn, "tmdb_enabled", "0")?;
+            db::meta_set(db, "tmdb_enabled", "0")?;
             self.full.stop_requested = true;
             self.inc.stop_requested = true;
         }
-        Ok(self.status(conn))
+        Ok(self.status(db))
     }
 
     /// 全量前置检查与状态初始化；返回 false 表示已在跑或已跑完（无需 reset）。
-    /// 真正跑循环的是 `run_full`，由调用方在后台任务里驱动。
-    pub fn start_full(&mut self, conn: &mut Connection, reset: bool) -> Result<bool, TmdbError> {
+    /// 真正跑循环的是 `step_full`，由调用方在后台任务里逐行驱动。
+    pub fn start_full(&mut self, db: &Db, reset: bool) -> Result<bool, TmdbError> {
         if !self.enabled {
             return Err(status_err(400, "TMDB 聚合匹配未开启"));
         }
@@ -495,31 +536,123 @@ impl Matcher {
             self.full_cursor = None;
             self.full.done = false;
             self.full.error = String::new();
-            db::meta_set(conn, "tmdb_full_done", "0")?;
-            db::meta_set(conn, "tmdb_full_cursor", "")?;
+            db::meta_set(db, "tmdb_full_done", "0")?;
+            db::meta_set(db, "tmdb_full_cursor", "")?;
         }
         self.full.started = true;
-        db::meta_set(conn, "tmdb_full_started", "1")?;
+        db::meta_set(db, "tmdb_full_started", "1")?;
+        self.full.running = true;
+        self.full.stop_requested = false;
+        self.full.started_at = Some(now_iso());
+        self.full.finished_at = None;
+        self.full.processed = 0;
+        self.full.matched = 0;
+        self.full.failed = 0;
+        self.full.skipped = 0;
+        self.full.error = String::new();
+        self.full.total = self.eligible_count(db);
+        self.full.page.clear();
+        self.full.page_pos = 0;
         Ok(true)
+    }
+
+    fn finish_full(&mut self, db: &Db) {
+        if !self.full.stop_requested && self.enabled {
+            self.full.done = true;
+            let _ = db::meta_set(db, "tmdb_full_done", "1");
+        }
+        self.full.running = false;
+        self.full.stop_requested = false;
+        self.full.current = String::new();
+        self.full.finished_at = Some(now_iso());
+    }
+
+    /// 增量开始：初始化游标与计数；返回 false 表示未开启/无 key/已在跑。
+    pub fn begin_incremental(&mut self, db: &Db) -> bool {
+        if !self.enabled || self.client.is_none() || self.inc.running {
+            return false;
+        }
+        self.inc.running = true;
+        self.inc.stop_requested = false;
+        self.inc.processed = 0;
+        self.inc.matched = 0;
+        self.inc.failed = 0;
+        self.inc.error = String::new();
+        self.inc.last_run_at = Some(now_iso());
+        self.inc.page.clear();
+        self.inc.page_pos = 0;
+        if self.inc_cursor.is_none() {
+            let c = Cursor {
+                first_seen: now_ms(),
+                vod_id: 0,
+            };
+            self.set_inc_cursor(db, c);
+        }
+        true
+    }
+
+    pub fn stop_incremental(&mut self) {
+        self.inc.stop_requested = true;
+    }
+
+    /// 失败重试开始：先把失败列表快照下来，只跑一遍；返回 false 表示未开启/无 key/已在跑。
+    pub fn begin_retry_failed(&mut self, db: &Db) -> bool {
+        if !self.enabled || self.client.is_none() || self.retry.running {
+            return false;
+        }
+        self.retry.running = true;
+        self.retry.stop_requested = false;
+        self.retry.processed = 0;
+        self.retry.matched = 0;
+        self.retry.failed = 0;
+        self.retry.error = String::new();
+        self.retry.started_at = Some(now_iso());
+        self.retry.finished_at = None;
+        let ids: Vec<i64> = {
+            let conn = db.lock();
+            let mut stmt = match conn.prepare(
+                "SELECT f.vod_id FROM tmdb_failed f JOIN items i ON i.vod_id=f.vod_id ORDER BY f.updated_at ASC",
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.retry.error = e.to_string();
+                    self.retry.running = false;
+                    return false;
+                }
+            };
+            let out = match stmt.query_map([], |r| r.get::<_, i64>(0)) {
+                Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
+                Err(e) => {
+                    self.retry.error = e.to_string();
+                    self.retry.running = false;
+                    return false;
+                }
+            };
+            out
+        };
+        self.retry.total = ids.len() as i64;
+        self.retry.ids = ids;
+        self.retry.pos = 0;
+        true
+    }
+
+    pub fn stop_retry_failed(&mut self) {
+        self.retry.stop_requested = true;
     }
 
     pub fn stop_full(&mut self) {
         self.full.stop_requested = true;
     }
 
-    fn set_inc_cursor(&mut self, conn: &mut Connection, cursor: Cursor) {
+    fn set_inc_cursor(&mut self, db: &Db, cursor: Cursor) {
         self.inc_cursor = Some(cursor);
         self.inc.since = cursor.first_seen;
         let _ = db::meta_set(
-            conn,
+            db,
             "tmdb_incremental_cursor",
             &serde_json::to_string(&cursor).unwrap_or_default(),
         );
-        let _ = db::meta_set(
-            conn,
-            "tmdb_incremental_since",
-            &cursor.first_seen.to_string(),
-        );
+        let _ = db::meta_set(db, "tmdb_incremental_since", &cursor.first_seen.to_string());
     }
 
     /// `/tv/{id}` 详情（带各季列表），缓存 200 条；不存在返回 None。
@@ -645,7 +778,7 @@ impl Matcher {
             MediaType::Tv => "/search/tv",
         };
         let mut out: HashMap<i64, Candidate> = HashMap::new();
-        let mut collect = |data: &Value, base: &str, out: &mut HashMap<i64, Candidate>| {
+        let collect = |data: &Value, base: &str, out: &mut HashMap<i64, Candidate>| {
             for item in data
                 .get("results")
                 .and_then(|r| r.as_array())
@@ -1208,13 +1341,7 @@ impl Matcher {
     }
 
     /// 保存匹配记录（写库 + 内存映射），返回记录。
-    pub fn save_match(
-        &mut self,
-        conn: &mut Connection,
-        vod: &Vod,
-        m: &Match,
-        source: &str,
-    ) -> MatchRecord {
+    pub fn save_match(&mut self, db: &Db, vod: &Vod, m: &Match, source: &str) -> MatchRecord {
         let id = vod.vod_id.unwrap_or(0);
         let rec = MatchRecord {
             tmdb_id: m.tmdb_id,
@@ -1225,7 +1352,7 @@ impl Matcher {
             year: m.year,
             matched_at: now_ms(),
         };
-        let _ = conn.execute(
+        let _ = db.lock().execute(
             "INSERT INTO tmdb_matches(vod_id,tmdb_id,media_type,season,source,title,year,matched_at) \
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(vod_id) DO UPDATE SET tmdb_id=excluded.tmdb_id, \
              media_type=excluded.media_type, season=excluded.season, source=excluded.source, \
@@ -1242,7 +1369,7 @@ impl Matcher {
     /// 匹配一部片：已有记录且非 force 时直接返回；同一作品正在后台匹配时等它结束。
     pub async fn match_vod(
         &mut self,
-        conn: &mut Connection,
+        db: &Db,
         vod: &Vod,
         opts: MatchOpts,
     ) -> Result<Option<MatchRecord>, TmdbError> {
@@ -1278,7 +1405,7 @@ impl Matcher {
             let mut g = self.in_flight.lock().await;
             g.insert(id, notify.clone());
         }
-        let result = self.match_vod_job(conn, vod, &opts).await;
+        let result = self.match_vod_job(db, vod, &opts).await;
         {
             let mut g = self.in_flight.lock().await;
             g.remove(&id);
@@ -1289,7 +1416,7 @@ impl Matcher {
 
     async fn match_vod_job(
         &mut self,
-        conn: &mut Connection,
+        db: &Db,
         vod: &Vod,
         opts: &MatchOpts,
     ) -> Result<Option<MatchRecord>, TmdbError> {
@@ -1307,319 +1434,269 @@ impl Matcher {
         match m {
             None => {
                 if opts.manual_id.is_none() {
-                    tmdb::mark_failed(conn, id, "未匹配到可靠的 TMDB 条目");
+                    tmdb::mark_failed(db, id, "未匹配到可靠的 TMDB 条目");
                 }
                 Ok(None)
             }
             Some(m) => {
-                tmdb::clear_failed(conn, id);
+                tmdb::clear_failed(db, id);
                 let source = if opts.manual_id.is_some() {
                     "manual"
                 } else {
                     "auto"
                 };
-                Ok(Some(self.save_match(conn, vod, &m, source)))
+                Ok(Some(self.save_match(db, vod, &m, source)))
             }
         }
     }
 
-    /// 全量扫描：按 first_seen_at DESC 从新入库向旧库走，可随时停止；
-    /// 已匹配的行跳过不调 API、不 sleep。
-    pub async fn run_full(&mut self, conn: &mut Connection) {
-        if self.full.running {
-            return;
+    /// 全量扫描单步：按 first_seen_at DESC 从新入库向旧库走，一次只处理一行；
+    /// 已匹配的行跳过不调 API、不 sleep。调用方（后台任务）在每次调用后放锁，
+    /// `DidApi` 时 sleep `delay_ms` 再继续。
+    pub async fn step_full(&mut self, db: &Db) -> LoopStep {
+        if !self.enabled || self.full.stop_requested {
+            self.finish_full(db);
+            return LoopStep::Stopped;
         }
-        self.full.running = true;
-        self.full.stop_requested = false;
-        self.full.started_at = Some(now_iso());
-        self.full.finished_at = None;
-        self.full.processed = 0;
-        self.full.matched = 0;
-        self.full.failed = 0;
-        self.full.skipped = 0;
-        self.full.error = String::new();
-        self.full.total = self.eligible_count(conn);
-        while self.enabled && !self.full.stop_requested {
-            let mut sql = format!(
-                "SELECT vod_id, first_seen_at, json FROM items WHERE type_id_1 {}",
-                self.type_sql()
-            );
-            let mut args: Vec<i64> = Vec::new();
-            if let Some(c) = self.full_cursor {
-                sql.push_str(" AND (first_seen_at < ?1 OR (first_seen_at = ?1 AND vod_id < ?2))");
-                args.push(c.first_seen);
-                args.push(c.vod_id);
-            }
-            sql.push_str(" ORDER BY first_seen_at DESC, vod_id DESC LIMIT 20");
-            let rows: Vec<(i64, i64, String)> = {
-                let mut stmt = match conn.prepare(&sql) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        self.full.error = e.to_string();
-                        break;
-                    }
-                };
-                let param_refs: Vec<&dyn rusqlite::types::ToSql> = args
-                    .iter()
-                    .map(|a| a as &dyn rusqlite::types::ToSql)
-                    .collect();
-                let out = match stmt.query_map(&param_refs[..], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                }) {
-                    Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
-                    Err(e) => {
-                        self.full.error = e.to_string();
-                        break;
-                    }
-                };
-                out
+        if self.full.page_pos >= self.full.page.len() {
+            let rows = match fetch_page(db, &self.type_sql(), self.full_cursor, false) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.full.error = e;
+                    self.finish_full(db);
+                    return LoopStep::Done;
+                }
             };
             if rows.is_empty() {
-                break;
+                self.finish_full(db);
+                return LoopStep::Done;
             }
-            for (vod_id, first_seen, json) in rows {
-                if !self.enabled || self.full.stop_requested {
-                    break;
+            self.full.page = rows;
+            self.full.page_pos = 0;
+        }
+        let (vod_id, first_seen, json) = self.full.page[self.full.page_pos].clone();
+        self.full.page_pos += 1;
+        let vod = vod_from_json(&json);
+        self.full.current = clean(vod.vod_name.as_deref());
+        self.full.processed += 1;
+        let mut did_api = false;
+        match self.match_one_row(db, &vod, vod_id).await {
+            RowOutcome::Skipped => {
+                self.full.skipped += 1;
+                tmdb::clear_failed(db, vod_id);
+            }
+            RowOutcome::Matched => {
+                self.full.matched += 1;
+                tmdb::clear_failed(db, vod_id);
+                did_api = true;
+            }
+            RowOutcome::Failed => {
+                self.full.failed += 1;
+                did_api = true;
+            }
+            RowOutcome::Error(e) => {
+                self.full.failed += 1;
+                self.full.error = e.to_string();
+                if matches!(e, TmdbError::Status(401, _)) {
+                    self.full.stop_requested = true;
                 }
-                let vod = vod_from_json(&json);
-                self.full.current = clean(vod.vod_name.as_deref());
-                self.full.processed += 1;
-                let mut did_api = false;
-                match self.match_one_row(conn, &vod, vod_id).await {
-                    RowOutcome::Skipped => {
-                        self.full.skipped += 1;
-                        tmdb::clear_failed(conn, vod_id);
-                    }
-                    RowOutcome::Matched => {
-                        self.full.matched += 1;
-                        tmdb::clear_failed(conn, vod_id);
-                        did_api = true;
-                    }
-                    RowOutcome::Failed => {
-                        self.full.failed += 1;
-                        did_api = true;
-                    }
-                    RowOutcome::Error(e) => {
-                        self.full.failed += 1;
-                        self.full.error = e.to_string();
-                        if matches!(e, TmdbError::Status(401, _)) {
-                            self.full.stop_requested = true;
-                        }
-                        did_api = true;
-                    }
-                }
-                let cursor = Cursor { first_seen, vod_id };
-                self.full_cursor = Some(cursor);
-                self.full.has_cursor = true;
-                let _ = db::meta_set(
-                    conn,
-                    "tmdb_full_cursor",
-                    &serde_json::to_string(&cursor).unwrap_or_default(),
-                );
-                if did_api {
-                    tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
-                }
+                did_api = true;
             }
         }
-        if !self.full.stop_requested && self.enabled {
-            self.full.done = true;
-            let _ = db::meta_set(conn, "tmdb_full_done", "1");
+        let cursor = Cursor { first_seen, vod_id };
+        self.full_cursor = Some(cursor);
+        self.full.has_cursor = true;
+        let _ = db::meta_set(
+            db,
+            "tmdb_full_cursor",
+            &serde_json::to_string(&cursor).unwrap_or_default(),
+        );
+        if did_api {
+            LoopStep::DidApi
+        } else {
+            LoopStep::Skipped
         }
-        self.full.running = false;
-        self.full.stop_requested = false;
-        self.full.current = String::new();
-        self.full.finished_at = Some(now_iso());
     }
 
     /// 全量循环里的一行：已匹配跳过，否则调 `match_vod`。
-    async fn match_one_row(&mut self, conn: &mut Connection, vod: &Vod, vod_id: i64) -> RowOutcome {
+    async fn match_one_row(&mut self, db: &Db, vod: &Vod, vod_id: i64) -> RowOutcome {
         if self.map.contains_key(&vod_id) {
             return RowOutcome::Skipped;
         }
-        match self.match_vod(conn, vod, MatchOpts::default()).await {
+        match self.match_vod(db, vod, MatchOpts::default()).await {
             Ok(Some(_)) => RowOutcome::Matched,
             Ok(None) => RowOutcome::Failed,
             Err(e) => RowOutcome::Error(e),
         }
     }
 
-    /// 增量匹配：从独立游标向新走；已匹配的行不调 API。
-    pub async fn run_incremental(&mut self, conn: &mut Connection) {
-        if !self.enabled || self.client.is_none() || self.inc.running {
-            return;
+    /// 增量匹配单步：从独立游标向新走，一次只处理一行；已匹配的行不调 API。
+    pub async fn step_incremental(&mut self, db: &Db) -> LoopStep {
+        if !self.enabled || self.inc.stop_requested {
+            self.inc.running = false;
+            self.inc.stop_requested = false;
+            return LoopStep::Stopped;
         }
-        self.inc.running = true;
-        self.inc.stop_requested = false;
-        self.inc.processed = 0;
-        self.inc.matched = 0;
-        self.inc.failed = 0;
-        self.inc.error = String::new();
-        self.inc.last_run_at = Some(now_iso());
-        let mut cursor = match self.inc_cursor {
-            Some(c) => c,
-            None => {
+        if self.inc.page_pos >= self.inc.page.len() {
+            if self.inc_cursor.is_none() {
                 let c = Cursor {
                     first_seen: now_ms(),
                     vod_id: 0,
                 };
-                self.set_inc_cursor(conn, c);
-                c
+                self.set_inc_cursor(db, c);
             }
-        };
-        while self.enabled && !self.inc.stop_requested {
-            let sql = format!(
-                "SELECT vod_id, first_seen_at, json FROM items WHERE type_id_1 {} \
-                 AND (first_seen_at > ?1 OR (first_seen_at = ?1 AND vod_id > ?2)) \
-                 ORDER BY first_seen_at ASC, vod_id ASC LIMIT 50",
-                self.type_sql()
-            );
-            let rows: Vec<(i64, i64, String)> = {
-                let mut stmt = match conn.prepare(&sql) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        self.inc.error = e.to_string();
-                        break;
-                    }
-                };
-                let out =
-                    match stmt.query_map(rusqlite::params![cursor.first_seen, cursor.vod_id], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    }) {
-                        Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
-                        Err(e) => {
-                            self.inc.error = e.to_string();
-                            break;
-                        }
-                    };
-                out
+            let cursor = self.inc_cursor.unwrap();
+            let rows = match fetch_page(db, &self.type_sql(), Some(cursor), true) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.inc.error = e;
+                    self.inc.running = false;
+                    return LoopStep::Done;
+                }
             };
             if rows.is_empty() {
-                break;
+                self.inc.running = false;
+                self.inc.stop_requested = false;
+                return LoopStep::Done;
             }
-            for (vod_id, first_seen, json) in rows {
-                if !self.enabled || self.inc.stop_requested {
-                    break;
-                }
-                let vod = vod_from_json(&json);
-                let did_api = !self.map.contains_key(&vod_id);
-                match self.match_vod(conn, &vod, MatchOpts::default()).await {
-                    Ok(Some(_)) => {
-                        self.inc.matched += 1;
-                        self.inc.processed += 1;
-                        tmdb::clear_failed(conn, vod_id);
-                    }
-                    Ok(None) => {
-                        self.inc.failed += 1;
-                        self.inc.processed += 1;
-                    }
-                    Err(e) => {
-                        self.inc.failed += 1;
-                        self.inc.processed += 1;
-                        self.inc.error = e.to_string();
-                        if matches!(e, TmdbError::Status(401, _)) {
-                            self.inc.stop_requested = true;
-                        }
-                    }
-                }
-                cursor = Cursor { first_seen, vod_id };
-                self.set_inc_cursor(conn, cursor);
-                if did_api {
-                    tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            self.inc.page = rows;
+            self.inc.page_pos = 0;
+        }
+        let (vod_id, first_seen, json) = self.inc.page[self.inc.page_pos].clone();
+        self.inc.page_pos += 1;
+        let vod = vod_from_json(&json);
+        let did_api = !self.map.contains_key(&vod_id);
+        match self.match_vod(db, &vod, MatchOpts::default()).await {
+            Ok(Some(_)) => {
+                self.inc.matched += 1;
+                self.inc.processed += 1;
+                tmdb::clear_failed(db, vod_id);
+            }
+            Ok(None) => {
+                self.inc.failed += 1;
+                self.inc.processed += 1;
+            }
+            Err(e) => {
+                self.inc.failed += 1;
+                self.inc.processed += 1;
+                self.inc.error = e.to_string();
+                if matches!(e, TmdbError::Status(401, _)) {
+                    self.inc.stop_requested = true;
                 }
             }
         }
-        self.inc.running = false;
-        self.inc.stop_requested = false;
+        let cursor = Cursor { first_seen, vod_id };
+        self.set_inc_cursor(db, cursor);
+        if did_api {
+            LoopStep::DidApi
+        } else {
+            LoopStep::Skipped
+        }
     }
 
-    /// 重试失败表：开始时先把失败列表快照下来，只跑一遍。
-    pub async fn run_retry_failed(&mut self, conn: &mut Connection) {
-        if !self.enabled || self.client.is_none() || self.retry.running {
-            return;
+    /// 失败重试单步：按开始时的快照逐条跑，一次只处理一条；已匹配的清失败记录。
+    pub async fn step_retry_failed(&mut self, db: &Db) -> LoopStep {
+        if !self.enabled || self.retry.stop_requested {
+            self.retry.running = false;
+            self.retry.stop_requested = false;
+            self.retry.current = String::new();
+            self.retry.finished_at = Some(now_iso());
+            return LoopStep::Stopped;
         }
-        self.retry.running = true;
-        self.retry.stop_requested = false;
-        self.retry.processed = 0;
-        self.retry.matched = 0;
-        self.retry.failed = 0;
-        self.retry.error = String::new();
-        self.retry.started_at = Some(now_iso());
-        self.retry.finished_at = None;
-        let ids: Vec<i64> = {
-            let mut stmt = match conn.prepare(
-                "SELECT f.vod_id FROM tmdb_failed f JOIN items i ON i.vod_id=f.vod_id ORDER BY f.updated_at ASC",
-            ) {
-                Ok(s) => s,
-                Err(e) => {
-                    self.retry.error = e.to_string();
-                    self.retry.running = false;
-                    return;
-                }
-            };
-            let out = match stmt.query_map([], |r| r.get::<_, i64>(0)) {
-                Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
-                Err(e) => {
-                    self.retry.error = e.to_string();
-                    self.retry.running = false;
-                    return;
-                }
-            };
-            out
+        if self.retry.pos >= self.retry.ids.len() {
+            self.retry.running = false;
+            self.retry.stop_requested = false;
+            self.retry.current = String::new();
+            self.retry.finished_at = Some(now_iso());
+            return LoopStep::Done;
+        }
+        let vod_id = self.retry.ids[self.retry.pos];
+        self.retry.pos += 1;
+        let row = db.lock().query_row(
+            "SELECT json, first_seen_at FROM items WHERE vod_id=?1",
+            [vod_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        );
+        let (json, _first_seen) = match row {
+            Ok(v) => v,
+            Err(_) => {
+                tmdb::clear_failed(db, vod_id);
+                return LoopStep::Skipped;
+            }
         };
-        self.retry.total = ids.len() as i64;
-        for vod_id in ids {
-            if !self.enabled || self.retry.stop_requested {
-                break;
-            }
-            let row = conn.query_row(
-                "SELECT json, first_seen_at FROM items WHERE vod_id=?1",
-                [vod_id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-            );
-            let (json, _first_seen) = match row {
-                Ok(v) => v,
-                Err(_) => {
-                    tmdb::clear_failed(conn, vod_id);
-                    continue;
-                }
-            };
-            let vod = vod_from_json(&json);
-            self.retry.current = clean(vod.vod_name.as_deref());
-            self.retry.processed += 1;
-            if self.map.contains_key(&vod_id) {
-                tmdb::clear_failed(conn, vod_id);
-                continue;
-            }
-            match self.match_vod(conn, &vod, MatchOpts::default()).await {
-                Ok(Some(_)) => {
-                    self.retry.matched += 1;
-                    tmdb::clear_failed(conn, vod_id);
-                }
-                Ok(None) => {
-                    self.retry.failed += 1;
-                }
-                Err(e) => {
-                    self.retry.failed += 1;
-                    self.retry.error = e.to_string();
-                    if matches!(e, TmdbError::Status(401, _)) {
-                        self.retry.stop_requested = true;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+        let vod = vod_from_json(&json);
+        self.retry.current = clean(vod.vod_name.as_deref());
+        self.retry.processed += 1;
+        if self.map.contains_key(&vod_id) {
+            tmdb::clear_failed(db, vod_id);
+            return LoopStep::Skipped;
         }
-        self.retry.running = false;
-        self.retry.stop_requested = false;
-        self.retry.current = String::new();
-        self.retry.finished_at = Some(now_iso());
+        match self.match_vod(db, &vod, MatchOpts::default()).await {
+            Ok(Some(_)) => {
+                self.retry.matched += 1;
+                tmdb::clear_failed(db, vod_id);
+            }
+            Ok(None) => {
+                self.retry.failed += 1;
+            }
+            Err(e) => {
+                self.retry.failed += 1;
+                self.retry.error = e.to_string();
+                if matches!(e, TmdbError::Status(401, _)) {
+                    self.retry.stop_requested = true;
+                }
+            }
+        }
+        LoopStep::DidApi
+    }
+}
+
+/// 单步驱动的取页：全量从新向旧（游标 `<`）、增量从旧向新（游标 `>`）。
+/// 返回 Err 时调用方收尾——这里不碰 `self`，避免取页时还拿着锁就去调
+/// 会再加锁的收尾函数（那会死锁）。
+fn fetch_page(
+    db: &Db,
+    type_sql: &str,
+    cursor: Option<Cursor>,
+    ascending: bool,
+) -> Result<Vec<(i64, i64, String)>, String> {
+    let mut sql = format!(
+        "SELECT vod_id, first_seen_at, json FROM items WHERE type_id_1 {}",
+        type_sql
+    );
+    let mut args: Vec<i64> = Vec::new();
+    if let Some(c) = cursor {
+        if ascending {
+            sql.push_str(" AND (first_seen_at > ?1 OR (first_seen_at = ?1 AND vod_id > ?2))");
+        } else {
+            sql.push_str(" AND (first_seen_at < ?1 OR (first_seen_at = ?1 AND vod_id < ?2))");
+        }
+        args.push(c.first_seen);
+        args.push(c.vod_id);
+    }
+    if ascending {
+        sql.push_str(" ORDER BY first_seen_at ASC, vod_id ASC LIMIT 50");
+    } else {
+        sql.push_str(" ORDER BY first_seen_at DESC, vod_id DESC LIMIT 20");
+    }
+    let conn = db.lock();
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let param_refs: Vec<&dyn rusqlite::types::ToSql> = args
+        .iter()
+        .map(|a| a as &dyn rusqlite::types::ToSql)
+        .collect();
+    let mapped = stmt.query_map(&param_refs[..], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    });
+    match mapped {
+        Ok(rows) => rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -1683,15 +1760,15 @@ pub fn source_season(vod: &Vod, cfg: &SourceConfig) -> i64 {
 }
 
 /// 增量游标：读 meta（`tmdb_incremental_cursor`，旧版 `tmdb_incremental_since`）。
-fn read_inc_cursor(conn: &Connection) -> Option<Cursor> {
-    if let Some(raw) = db::meta_get(conn, "tmdb_incremental_cursor") {
+fn read_inc_cursor(db: &Db) -> Option<Cursor> {
+    if let Some(raw) = db::meta_get(db, "tmdb_incremental_cursor") {
         if let Ok(c) = serde_json::from_str::<Cursor>(&raw) {
             if c.first_seen >= 0 && c.vod_id >= 0 {
                 return Some(c);
             }
         }
     }
-    let since: i64 = db::meta_get(conn, "tmdb_incremental_since")
+    let since: i64 = db::meta_get(db, "tmdb_incremental_since")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     if since > 0 {
@@ -1794,13 +1871,10 @@ pub fn is_stub_details(d: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::schema::migrate;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn mem_db() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
-        conn
+    fn mem_db() -> Db {
+        Db::open_memory()
     }
 
     fn test_cfg() -> SourceConfig {
@@ -1818,20 +1892,14 @@ mod tests {
         }))
     }
 
-    fn insert_item(
-        conn: &mut Connection,
-        vod_id: i64,
-        type_id_1: i64,
-        name: &str,
-        first_seen: i64,
-    ) {
+    fn insert_item(db: &Db, vod_id: i64, type_id_1: i64, name: &str, first_seen: i64) {
         let json = serde_json::json!({
             "vod_id": vod_id, "vod_name": name, "type_id": type_id_1, "type_id_1": type_id_1,
             "vod_time": "2026-12-30 10:00:00", "vod_time_add": 1700000000,
             "vod_year": "2022", "vod_lang": "国语"
         })
         .to_string();
-        conn.execute(
+        db.lock().execute(
             "INSERT INTO items(vod_id,type_id,type_id_1,name,sub,year,vod_time,vod_time_add,first_seen_at,json,score,play_hash) \
              VALUES(?1,?2,?3,?4,'',2022,'2026-12-30 10:00:00',1700000000,?5,?6,NULL,'')",
             rusqlite::params![vod_id, type_id_1, type_id_1, name, first_seen, json],
@@ -1928,8 +1996,8 @@ mod tests {
         }
     }
 
-    fn matcher_with_mock(conn: &Connection, base: String) -> Matcher {
-        let mut m = Matcher::new(conn, test_cfg(), "test-secret".to_string());
+    fn matcher_with_mock(db: &Db, base: String) -> Matcher {
+        let mut m = Matcher::new(db, test_cfg(), "test-secret".to_string());
         m.client = Some(TmdbClient::new(base, "abc123".to_string()).unwrap());
         m.enabled = true;
         m.delay_ms = 0;
@@ -2032,8 +2100,8 @@ mod tests {
         );
         routes.insert("tv/999".to_string(), (404, serde_json::json!({})));
         let (mock, base) = MockTmdb::new(routes).await;
-        let conn = mem_db();
-        let mut m = matcher_with_mock(&conn, base);
+        let db = mem_db();
+        let mut m = matcher_with_mock(&db, base);
         assert_eq!(m.series_span(71026).await.unwrap(), Some((2017, 2026)));
         assert_eq!(m.series_span(999).await.unwrap(), None);
         let _ = mock;
@@ -2068,8 +2136,8 @@ mod tests {
             ),
         );
         let (_mock, base) = MockTmdb::new(routes).await;
-        let conn = mem_db();
-        let mut m = matcher_with_mock(&conn, base);
+        let db = mem_db();
+        let mut m = matcher_with_mock(&db, base);
         let v = vod("超级飞侠第二季", 2, "2022");
         let r = m.auto_match(&v).await.unwrap().expect("应匹配到");
         assert_eq!(r.tmdb_id, 71026);
@@ -2106,8 +2174,8 @@ mod tests {
         );
         // 279960 的 S2 查季 404（路由表里没有 → 默认 404）
         let (_mock, base) = MockTmdb::new(routes).await;
-        let conn = mem_db();
-        let mut m = matcher_with_mock(&conn, base);
+        let db = mem_db();
+        let mut m = matcher_with_mock(&db, base);
         let v = vod("超级飞侠第二季", 2, "2022");
         assert!(m.auto_match(&v).await.unwrap().is_none());
     }
@@ -2123,8 +2191,8 @@ mod tests {
             })]),
         );
         let (_mock, base) = MockTmdb::new(routes).await;
-        let conn = mem_db();
-        let mut m = matcher_with_mock(&conn, base);
+        let db = mem_db();
+        let mut m = matcher_with_mock(&db, base);
         let v = vod("火烧岛", 1, "2022");
         let r = m.auto_match(&v).await.unwrap().expect("弱候选应放行");
         assert_eq!(r.tmdb_id, 12345);
@@ -2160,8 +2228,8 @@ mod tests {
             );
         }
         let (_mock, base) = MockTmdb::new(routes).await;
-        let conn = mem_db();
-        let mut m = matcher_with_mock(&conn, base);
+        let db = mem_db();
+        let mut m = matcher_with_mock(&db, base);
         let v = vod("宝可梦", 2, "2010");
         let r = m.auto_match(&v).await.unwrap().expect("应匹配到年份近的");
         assert_eq!(r.tmdb_id, 1001);
@@ -2198,8 +2266,8 @@ mod tests {
             ),
         );
         let (_mock, base) = MockTmdb::new(routes).await;
-        let conn = mem_db();
-        let mut m = matcher_with_mock(&conn, base);
+        let db = mem_db();
+        let mut m = matcher_with_mock(&db, base);
         let v = vod("海贼王", 1, "2022");
         let r = m.auto_match(&v).await.unwrap().expect("应匹配到电影");
         assert_eq!(r.tmdb_id, 100);
@@ -2237,8 +2305,8 @@ mod tests {
             ),
         );
         let (_mock, base) = MockTmdb::new(routes).await;
-        let conn = mem_db();
-        let mut m = matcher_with_mock(&conn, base);
+        let db = mem_db();
+        let mut m = matcher_with_mock(&db, base);
         let v = vod("海贼王", 1, "2022");
         let r = m.auto_match(&v).await.unwrap().expect("应匹配到系列");
         assert_eq!(r.tmdb_id, 200);
@@ -2269,8 +2337,8 @@ mod tests {
             ),
         );
         let (_mock, base) = MockTmdb::new(routes).await;
-        let conn = mem_db();
-        let mut m = matcher_with_mock(&conn, base);
+        let db = mem_db();
+        let mut m = matcher_with_mock(&db, base);
         let v = vod("超级飞侠第二季", 2, "2022");
         // 季号 2 存在 → 通过
         let r = m
@@ -2327,12 +2395,12 @@ mod tests {
             ),
         );
         let (mock, base) = MockTmdb::new(routes).await;
-        let mut conn = mem_db();
-        let mut m = matcher_with_mock(&conn, base);
+        let db = mem_db();
+        let mut m = matcher_with_mock(&db, base);
         let mut v = vod("超级飞侠第二季", 2, "2022");
         v.vod_id = Some(7);
         let rec = m
-            .match_vod(&mut conn, &v, MatchOpts::default())
+            .match_vod(&db, &v, MatchOpts::default())
             .await
             .unwrap()
             .expect("应匹配到");
@@ -2342,7 +2410,7 @@ mod tests {
         // 第二次不调 API
         let hits_before = mock.hits();
         let rec2 = m
-            .match_vod(&mut conn, &v, MatchOpts::default())
+            .match_vod(&db, &v, MatchOpts::default())
             .await
             .unwrap()
             .expect("应直接返回已有记录");
@@ -2352,7 +2420,7 @@ mod tests {
         m.search_cache.clear();
         let rec3 = m
             .match_vod(
-                &mut conn,
+                &db,
                 &v,
                 MatchOpts {
                     force: true,
@@ -2369,16 +2437,13 @@ mod tests {
     #[tokio::test]
     async fn match_vod_no_match_records_failure() {
         let (_mock, base) = MockTmdb::new(HashMap::new()).await;
-        let mut conn = mem_db();
-        let mut m = matcher_with_mock(&conn, base);
+        let db = mem_db();
+        let mut m = matcher_with_mock(&db, base);
         let mut v = vod("根本不存在的片名xyz", 2, "2022");
         v.vod_id = Some(9);
-        let r = m
-            .match_vod(&mut conn, &v, MatchOpts::default())
-            .await
-            .unwrap();
+        let r = m.match_vod(&db, &v, MatchOpts::default()).await.unwrap();
         assert!(r.is_none());
-        assert_eq!(tmdb::failed_count(&conn), 1);
+        assert_eq!(tmdb::failed_count(&db), 1);
     }
 
     #[tokio::test]
@@ -2408,29 +2473,35 @@ mod tests {
             ),
         );
         let (mock, base) = MockTmdb::new(routes).await;
-        let mut conn = mem_db();
+        let db = mem_db();
         // 3 条：最新的一条已匹配（应跳过不调 API），其余两条待匹配
-        insert_item(&mut conn, 1, 2, "超级飞侠第二季", 3000);
-        insert_item(&mut conn, 2, 2, "根本不存在的片名xyz", 2000);
-        insert_item(&mut conn, 3, 2, "超级飞侠第二季", 1000);
+        insert_item(&db, 1, 2, "超级飞侠第二季", 3000);
+        insert_item(&db, 2, 2, "根本不存在的片名xyz", 2000);
+        insert_item(&db, 3, 2, "超级飞侠第二季", 1000);
         // 预置第 1 条的匹配
-        conn.execute(
+        db.lock().execute(
             "INSERT INTO tmdb_matches(vod_id,tmdb_id,media_type,season,source,title,year,matched_at) \
              VALUES(1,71026,'tv',2,'manual','超级飞侠',2017,0)",
             [],
         )
         .unwrap();
-        let mut m = matcher_with_mock(&conn, base);
-        m.run_full(&mut conn).await;
+        let mut m = matcher_with_mock(&db, base);
+        assert!(m.start_full(&db, true).unwrap());
+        loop {
+            match m.step_full(&db).await {
+                LoopStep::Done | LoopStep::Stopped => break,
+                _ => {}
+            }
+        }
         assert_eq!(m.full.processed, 3);
         assert_eq!(m.full.matched, 1); // 只有第 3 条新匹配
         assert_eq!(m.full.skipped, 1);
         assert_eq!(m.full.failed, 1); // 第 2 条匹配不上
         assert!(m.full.done);
-        assert_eq!(m.matched_count(&conn), 2);
+        assert_eq!(m.matched_count(&db), 2);
         assert!(mock.hits() > 0);
         // 游标落到最老一条
-        let cursor = db::meta_get(&conn, "tmdb_full_cursor").unwrap();
+        let cursor = db::meta_get(&db, "tmdb_full_cursor").unwrap();
         assert!(cursor.contains("\"vod_id\":3"), "{}", cursor);
     }
 
@@ -2461,23 +2532,35 @@ mod tests {
             ),
         );
         let (_mock, base) = MockTmdb::new(routes).await;
-        let mut conn = mem_db();
-        insert_item(&mut conn, 1, 2, "超级飞侠第二季", 1000);
-        insert_item(&mut conn, 2, 2, "超级飞侠第二季", 2000);
+        let db = mem_db();
+        insert_item(&db, 1, 2, "超级飞侠第二季", 1000);
+        insert_item(&db, 2, 2, "超级飞侠第二季", 2000);
         // 游标从 0 开始
         db::meta_set(
-            &conn,
+            &db,
             "tmdb_incremental_cursor",
             r#"{"first_seen":0,"vod_id":0}"#,
         )
         .unwrap();
-        let mut m = matcher_with_mock(&conn, base);
-        m.run_incremental(&mut conn).await;
+        let mut m = matcher_with_mock(&db, base);
+        assert!(m.begin_incremental(&db));
+        loop {
+            match m.step_incremental(&db).await {
+                LoopStep::Done | LoopStep::Stopped => break,
+                _ => {}
+            }
+        }
         assert_eq!(m.inc.processed, 2);
         assert_eq!(m.inc.matched, 2);
         assert_eq!(m.inc_cursor.unwrap().vod_id, 2);
         // 第二轮无新条目
-        m.run_incremental(&mut conn).await;
+        assert!(m.begin_incremental(&db));
+        loop {
+            match m.step_incremental(&db).await {
+                LoopStep::Done | LoopStep::Stopped => break,
+                _ => {}
+            }
+        }
         assert_eq!(m.inc.processed, 0);
     }
 
@@ -2508,17 +2591,23 @@ mod tests {
             ),
         );
         let (_mock, base) = MockTmdb::new(routes).await;
-        let mut conn = mem_db();
-        insert_item(&mut conn, 1, 2, "超级飞侠第二季", 1000);
-        insert_item(&mut conn, 2, 2, "根本不存在的片名xyz", 2000);
-        tmdb::mark_failed(&conn, 1, "未匹配");
-        tmdb::mark_failed(&conn, 2, "未匹配");
-        let mut m = matcher_with_mock(&conn, base);
-        m.run_retry_failed(&mut conn).await;
+        let db = mem_db();
+        insert_item(&db, 1, 2, "超级飞侠第二季", 1000);
+        insert_item(&db, 2, 2, "根本不存在的片名xyz", 2000);
+        tmdb::mark_failed(&db, 1, "未匹配");
+        tmdb::mark_failed(&db, 2, "未匹配");
+        let mut m = matcher_with_mock(&db, base);
+        assert!(m.begin_retry_failed(&db));
+        loop {
+            match m.step_retry_failed(&db).await {
+                LoopStep::Done | LoopStep::Stopped => break,
+                _ => {}
+            }
+        }
         assert_eq!(m.retry.processed, 2);
         assert_eq!(m.retry.matched, 1);
         assert_eq!(m.retry.failed, 1);
         // 匹配上的清掉失败记录，匹配不上的还留在表里
-        assert_eq!(tmdb::failed_count(&conn), 1);
+        assert_eq!(tmdb::failed_count(&db), 1);
     }
 }

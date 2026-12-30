@@ -7,7 +7,7 @@
 //! - `tmdbGet`：key 以 `eyJ` 开头走 `Authorization: Bearer`，否则走
 //!   `?api_key=`；429 最多重试 2 次；网络失败报 502。
 
-use crate::db;
+use crate::db::{self, Db};
 use crate::matcher::score::year_of;
 use crate::source::build_query;
 use aes_gcm::aead::Aead;
@@ -16,7 +16,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use rand::RngCore;
 use regex::Regex;
-use rusqlite::Connection;
+
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -132,8 +132,8 @@ pub fn tmdb_key_of(k: Option<&str>) -> Result<String, TmdbError> {
 
 /// 从 meta 读已保存的 key（`tmdb_api_key_enc`，解密失败返回空串）；
 /// 旧版明文 `tmdb_api_key` 读到后加密迁移并删除明文。
-pub fn load_stored_tmdb_key(conn: &Connection, secret: &str) -> String {
-    if let Some(enc) = db::meta_get(conn, "tmdb_api_key_enc") {
+pub fn load_stored_tmdb_key(db: &Db, secret: &str) -> String {
+    if let Some(enc) = db::meta_get(db, "tmdb_api_key_enc") {
         match decrypt_meta_secret(&enc, secret) {
             Ok(k) => return k,
             Err(e) => {
@@ -145,12 +145,14 @@ pub fn load_stored_tmdb_key(conn: &Connection, secret: &str) -> String {
             }
         }
     }
-    let legacy = db::meta_get(conn, "tmdb_api_key").unwrap_or_default();
+    let legacy = db::meta_get(db, "tmdb_api_key").unwrap_or_default();
     if !legacy.is_empty() {
         match encrypt_meta_secret(&legacy, secret) {
             Ok(enc) => {
-                let _ = db::meta_set(conn, "tmdb_api_key_enc", &enc);
-                let _ = conn.execute("DELETE FROM meta WHERE key='tmdb_api_key'", []);
+                let _ = db::meta_set(db, "tmdb_api_key_enc", &enc);
+                let _ = db
+                    .lock()
+                    .execute("DELETE FROM meta WHERE key='tmdb_api_key'", []);
             }
             Err(e) => eprintln!("[tmdb] API Key 加密迁移失败: {}", e),
         }
@@ -289,25 +291,28 @@ impl TmdbClient {
 }
 
 /// 匹配失败记录：对标 Node 版 `tmdbMarkFailed` / `tmdbClearFailed` / `tmdbFailedCount` / `tmdbFailedItems`。
-pub fn mark_failed(conn: &Connection, vod_id: i64, err: &str) {
+pub fn mark_failed(db: &Db, vod_id: i64, err: &str) {
     let msg: String = if err.is_empty() {
         "未匹配".to_string()
     } else {
         err.chars().take(300).collect()
     };
-    let _ = conn.execute(
+    let _ = db.lock().execute(
         "INSERT INTO tmdb_failed(vod_id,error,attempts,updated_at) VALUES(?1,?2,1,?3) \
          ON CONFLICT(vod_id) DO UPDATE SET error=excluded.error, attempts=tmdb_failed.attempts+1, updated_at=excluded.updated_at",
         rusqlite::params![vod_id, msg, now_ms()],
     );
 }
 
-pub fn clear_failed(conn: &Connection, vod_id: i64) {
-    let _ = conn.execute("DELETE FROM tmdb_failed WHERE vod_id=?1", [vod_id]);
+pub fn clear_failed(db: &Db, vod_id: i64) {
+    let _ = db
+        .lock()
+        .execute("DELETE FROM tmdb_failed WHERE vod_id=?1", [vod_id]);
 }
 
-pub fn failed_count(conn: &Connection) -> i64 {
-    conn.query_row("SELECT COUNT(*) FROM tmdb_failed", [], |r| r.get(0))
+pub fn failed_count(db: &Db) -> i64 {
+    db.lock()
+        .query_row("SELECT COUNT(*) FROM tmdb_failed", [], |r| r.get(0))
         .unwrap_or(0)
 }
 
@@ -321,8 +326,9 @@ pub struct FailedItem {
     pub updated_at: i64,
 }
 
-pub fn failed_items(conn: &Connection, limit: i64) -> Vec<FailedItem> {
+pub fn failed_items(db: &Db, limit: i64) -> Vec<FailedItem> {
     let limit = limit.clamp(1, 100);
+    let conn = db.lock();
     let mut stmt = match conn.prepare(
         "SELECT f.vod_id, f.error, f.attempts, f.updated_at, i.name, i.year \
          FROM tmdb_failed f LEFT JOIN items i ON i.vod_id=f.vod_id \
@@ -406,39 +412,36 @@ mod tests {
 
     #[test]
     fn stored_key_roundtrip_and_legacy_migration() {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::db::schema::migrate(&conn).unwrap();
+        let db = Db::open_memory();
         // 加密存储路径
         let enc = encrypt_meta_secret("k1", "s3cr3t").unwrap();
-        crate::db::meta_set(&conn, "tmdb_api_key_enc", &enc).unwrap();
-        assert_eq!(load_stored_tmdb_key(&conn, "s3cr3t"), "k1");
-        assert_eq!(load_stored_tmdb_key(&conn, "wrong"), "");
+        crate::db::meta_set(&db, "tmdb_api_key_enc", &enc).unwrap();
+        assert_eq!(load_stored_tmdb_key(&db, "s3cr3t"), "k1");
+        assert_eq!(load_stored_tmdb_key(&db, "wrong"), "");
         // 旧版明文迁移：读到后加密并删除明文
-        let conn2 = Connection::open_in_memory().unwrap();
-        crate::db::schema::migrate(&conn2).unwrap();
-        crate::db::meta_set(&conn2, "tmdb_api_key", "legacy-key").unwrap();
-        assert_eq!(load_stored_tmdb_key(&conn2, "s3cr3t"), "legacy-key");
-        assert!(crate::db::meta_get(&conn2, "tmdb_api_key").is_none());
-        let enc2 = crate::db::meta_get(&conn2, "tmdb_api_key_enc").unwrap();
+        let db2 = Db::open_memory();
+        crate::db::meta_set(&db2, "tmdb_api_key", "legacy-key").unwrap();
+        assert_eq!(load_stored_tmdb_key(&db2, "s3cr3t"), "legacy-key");
+        assert!(crate::db::meta_get(&db2, "tmdb_api_key").is_none());
+        let enc2 = crate::db::meta_get(&db2, "tmdb_api_key_enc").unwrap();
         assert_eq!(decrypt_meta_secret(&enc2, "s3cr3t").unwrap(), "legacy-key");
     }
 
     #[test]
     fn failed_helpers() {
-        let conn = Connection::open_in_memory().unwrap();
-        crate::db::schema::migrate(&conn).unwrap();
-        mark_failed(&conn, 7, "未匹配");
-        mark_failed(&conn, 7, "还是没匹配");
-        mark_failed(&conn, 8, "超时");
-        assert_eq!(failed_count(&conn), 2);
-        let items = failed_items(&conn, 20);
+        let db = Db::open_memory();
+        mark_failed(&db, 7, "未匹配");
+        mark_failed(&db, 7, "还是没匹配");
+        mark_failed(&db, 8, "超时");
+        assert_eq!(failed_count(&db), 2);
+        let items = failed_items(&db, 20);
         assert_eq!(items.len(), 2);
         let seven = items.iter().find(|i| i.vod_id == 7).unwrap();
         assert_eq!(seven.attempts, 2);
         assert_eq!(seven.error, "还是没匹配");
         assert_eq!(seven.name, "#7");
-        clear_failed(&conn, 7);
-        assert_eq!(failed_count(&conn), 1);
+        clear_failed(&db, 7);
+        assert_eq!(failed_count(&db), 1);
     }
 
     /// 本地 mock TMDB：按路径返回固定 JSON，并计数请求。

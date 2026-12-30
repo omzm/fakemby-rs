@@ -10,13 +10,13 @@
 //!   其他库；收尾清 `detail_cache`（只留 1 天）与过期会话。
 //! - 日期一律用服务器本地时间（与 Node 版 `new Date()` 一致）。
 
-use crate::db;
+use crate::db::{self, Db};
 use crate::matcher::normalize::clean;
 use crate::source::{
     parent_type_of, SourceClient, SourceConfig, Vod, DEFAULT_ATTEMPTS, DEFAULT_TIMEOUT,
 };
 use chrono::{Local, NaiveDateTime, TimeZone};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
 use serde::Serialize;
 use serde_json::Value;
 use sha1::Digest;
@@ -128,11 +128,12 @@ pub fn sync_libs(cfg: &SourceConfig) -> Vec<crate::source::Library> {
     }
 }
 
-pub fn lib_complete(conn: &Connection, type_id: i32) -> bool {
-    db::meta_get(conn, &format!("full_done_{}", type_id)).as_deref() == Some("1")
+pub fn lib_complete(db: &Db, type_id: i32) -> bool {
+    db::meta_get(db, &format!("full_done_{}", type_id)).as_deref() == Some("1")
 }
 
-pub fn lib_count(conn: &Connection, type_id: i32) -> i64 {
+pub fn lib_count(db: &Db, type_id: i32) -> i64 {
+    let conn = db.lock();
     conn.query_row(
         "SELECT COUNT(*) FROM items WHERE type_id_1=?1",
         [type_id],
@@ -142,12 +143,13 @@ pub fn lib_count(conn: &Connection, type_id: i32) -> i64 {
 }
 
 /// 删除 `detail_cache` 里超过 1 天的条目，返回删除行数。
-pub fn prune_detail_cache(conn: &Connection, now: i64) -> i64 {
-    conn.execute(
-        "DELETE FROM detail_cache WHERE fetched_at<?1",
-        [now - DETAIL_CACHE_KEEP_MS],
-    )
-    .unwrap_or(0) as i64
+pub fn prune_detail_cache(db: &Db, now: i64) -> i64 {
+    db.lock()
+        .execute(
+            "DELETE FROM detail_cache WHERE fetched_at<?1",
+            [now - DETAIL_CACHE_KEEP_MS],
+        )
+        .unwrap_or(0) as i64
 }
 
 /// 本地日期 `YYYY-MM-DD`，`days_ago` 天前。
@@ -193,9 +195,9 @@ impl TodayStats {
 
 /// 今日同步统计：优先读 meta 累计（`sync_day_YYYY-MM-DD`），没有时回退查
 /// `first_seen_at` 落在今天的条数。
-pub fn today_sync_stats(conn: &Connection) -> TodayStats {
+pub fn today_sync_stats(db: &Db) -> TodayStats {
     let date = today_key(0);
-    if let Some(raw) = db::meta_get(conn, &format!("sync_day_{}", date)) {
+    if let Some(raw) = db::meta_get(db, &format!("sync_day_{}", date)) {
         if let Ok(s) = serde_json::from_str::<Value>(&raw) {
             return TodayStats {
                 date,
@@ -204,7 +206,8 @@ pub fn today_sync_stats(conn: &Connection) -> TodayStats {
             };
         }
     }
-    let added = conn
+    let added = db
+        .lock()
         .query_row(
             "SELECT COUNT(*) FROM items WHERE first_seen_at>=?1",
             [today_start_ms()],
@@ -219,13 +222,13 @@ pub fn today_sync_stats(conn: &Connection) -> TodayStats {
 }
 
 /// 把本轮新增/更新数累计进今天的 meta（只留最近 7 天）。
-pub fn record_today_sync(conn: &mut Connection, total: &SyncStats) {
+pub fn record_today_sync(db: &Db, total: &SyncStats) {
     let key = format!("sync_day_{}", today_key(0));
     let mut added = 0i64;
     let mut updated = 0i64;
     let mut runs = 0i64;
     let mut existed = false;
-    if let Some(raw) = db::meta_get(conn, &key) {
+    if let Some(raw) = db::meta_get(db, &key) {
         if let Ok(s) = serde_json::from_str::<Value>(&raw) {
             added = s["added"].as_i64().unwrap_or(0);
             updated = s["updated"].as_i64().unwrap_or(0);
@@ -236,7 +239,8 @@ pub fn record_today_sync(conn: &mut Connection, total: &SyncStats) {
     if !existed {
         // 当天第一次记录：先用库里 first_seen_at 落在今天的条数打底
         // （覆盖本版上线前今天已同步的），再只加更新数，避免新增重复算
-        added = conn
+        added = db
+            .lock()
             .query_row(
                 "SELECT COUNT(*) FROM items WHERE first_seen_at>=?1",
                 [today_start_ms()],
@@ -250,12 +254,12 @@ pub fn record_today_sync(conn: &mut Connection, total: &SyncStats) {
     }
     runs += 1;
     let _ = db::meta_set(
-        conn,
+        db,
         &key,
         &serde_json::json!({ "added": added, "updated": updated, "runs": runs }).to_string(),
     );
     for i in 7..=30 {
-        let _ = db::meta_del(conn, &format!("sync_day_{}", today_key(i)));
+        let _ = db::meta_del(db, &format!("sync_day_{}", today_key(i)));
     }
 }
 
@@ -361,12 +365,13 @@ pub enum FirstSeenMode {
 /// 把一页源站条目写进库（一个事务）。`scan_lib_type` 给定时，见过的条目
 /// 记进 `full_seen`（供全量扫完对账删除用）。
 pub fn upsert_page(
-    conn: &mut Connection,
+    db: &Db,
     list: &[Value],
     mode: FirstSeenMode,
     scan_lib_type: Option<i32>,
     cfg: &SourceConfig,
 ) -> anyhow::Result<SyncStats> {
+    let mut conn = db.lock();
     let mut stats = SyncStats::default();
     let tx = conn.transaction()?;
     let r: anyhow::Result<()> = (|| {
@@ -486,12 +491,14 @@ pub fn upsert_page(
 /// 失败记录与用户数据；`on_delete` 供调用方清理内存态（tmdb 映射等）。
 /// 扫描期间刚更新的条目会跳到第 1 页而没被 seen，用本轮开始时间守住。
 pub fn delete_missing_for_lib(
-    conn: &mut Connection,
+    db: &Db,
     lib_type: i32,
-    on_delete: &mut dyn FnMut(i64),
+    on_delete: &mut (dyn FnMut(i64) + Send),
 ) -> anyhow::Result<i64> {
+    // 先读 meta（会加锁），再拿连接锁做查询与事务——顺序反了会自死锁。
     let started_at =
-        db::meta_get(conn, &format!("full_scan_started_{}", lib_type)).unwrap_or_default();
+        db::meta_get(db, &format!("full_scan_started_{}", lib_type)).unwrap_or_default();
+    let mut conn = db.lock();
     let gone: Vec<i64> = {
         let mut stmt = conn.prepare(
             "SELECT vod_id FROM items WHERE type_id_1=?1 \
@@ -555,38 +562,39 @@ fn list_of(data: &Value) -> Vec<Value> {
 /// 一个库的全量扫描：从检查点续跑，`SYNC_CONCURRENCY` 页并发拉取。
 pub async fn sync_lib_full(
     client: &SourceClient,
-    conn: &mut Connection,
+    db: &Db,
     lib: &crate::source::Library,
     cfg: &SourceConfig,
     opts: &SyncOptions,
-    on_delete: &mut dyn FnMut(i64),
+    on_delete: &mut (dyn FnMut(i64) + Send),
 ) -> anyhow::Result<SyncStats> {
     let mut stats = SyncStats::default();
-    let mut page = db::meta_get(conn, &format!("full_next_page_{}", lib.type_id))
+    let mut page = db::meta_get(db, &format!("full_next_page_{}", lib.type_id))
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(1)
         .max(1);
     // meta 里 0/缺失 = 无限（Node 版的 Infinity）
-    let mut pagecount = db::meta_get(conn, &format!("full_pagecount_{}", lib.type_id))
+    let mut pagecount = db::meta_get(db, &format!("full_pagecount_{}", lib.type_id))
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|p| *p > 0)
         .unwrap_or(i64::MAX);
     let was_active =
-        db::meta_get(conn, &format!("full_scan_active_{}", lib.type_id)).as_deref() == Some("1");
+        db::meta_get(db, &format!("full_scan_active_{}", lib.type_id)).as_deref() == Some("1");
     if page == 1 {
-        let _ = db::meta_del(conn, &format!("full_gap_{}", lib.type_id));
+        let _ = db::meta_del(db, &format!("full_gap_{}", lib.type_id));
     }
     let mut reconcile = (page == 1 || was_active)
-        && db::meta_get(conn, &format!("full_gap_{}", lib.type_id)).as_deref() != Some("1");
+        && db::meta_get(db, &format!("full_gap_{}", lib.type_id)).as_deref() != Some("1");
     if page == 1 {
-        conn.execute("DELETE FROM full_seen WHERE lib_type=?1", [lib.type_id])?;
+        db.lock()
+            .execute("DELETE FROM full_seen WHERE lib_type=?1", [lib.type_id])?;
         db::meta_set(
-            conn,
+            db,
             &format!("full_scan_started_{}", lib.type_id),
             &local_datetime_str(),
         )?;
     }
-    db::meta_set(conn, &format!("full_scan_active_{}", lib.type_id), "1")?;
+    db::meta_set(db, &format!("full_scan_active_{}", lib.type_id), "1")?;
     let t0 = Instant::now();
     let mut saw_data = false;
     let mut empty_seen = false;
@@ -630,12 +638,12 @@ pub async fn sync_lib_full(
             .enumerate()
             .find(|(i, d)| list_of(d).is_empty() && batch[*i] <= pagecount_of(d, pagecount));
         if let Some((gap_i, _)) = gap {
-            let tries = db::meta_get(conn, &format!("full_empty_tries_{}", lib.type_id))
+            let tries = db::meta_get(db, &format!("full_empty_tries_{}", lib.type_id))
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0)
                 + 1;
             db::meta_set(
-                conn,
+                db,
                 &format!("full_empty_tries_{}", lib.type_id),
                 &tries.to_string(),
             )?;
@@ -645,10 +653,10 @@ pub async fn sync_lib_full(
                     batch[gap_i]
                 ));
             }
-            db::meta_set(conn, &format!("full_gap_{}", lib.type_id), "1")?;
+            db::meta_set(db, &format!("full_gap_{}", lib.type_id), "1")?;
             reconcile = false;
         }
-        let _ = db::meta_del(conn, &format!("full_empty_tries_{}", lib.type_id));
+        let _ = db::meta_del(db, &format!("full_empty_tries_{}", lib.type_id));
         for data in &datas {
             pagecount = pagecount_of(data, pagecount);
             let list = list_of(data);
@@ -658,7 +666,7 @@ pub async fn sync_lib_full(
                 saw_data = true;
             }
             let st = upsert_page(
-                conn,
+                db,
                 &list,
                 FirstSeenMode::Source,
                 if reconcile { Some(lib.type_id) } else { None },
@@ -670,7 +678,7 @@ pub async fn sync_lib_full(
         page += batch.len() as i64;
         tokio::task::yield_now().await;
         db::meta_set(
-            conn,
+            db,
             &format!("full_next_page_{}", lib.type_id),
             &page.to_string(),
         )?;
@@ -680,7 +688,7 @@ pub async fn sync_lib_full(
             pagecount.to_string()
         };
         db::meta_set(
-            conn,
+            db,
             &format!("full_pagecount_{}", lib.type_id),
             &pagecount_str,
         )?;
@@ -701,14 +709,16 @@ pub async fn sync_lib_full(
     }
     let finished = page > pagecount || (empty_seen && pagecount == i64::MAX);
     if finished && reconcile && saw_data {
-        stats.deleted = delete_missing_for_lib(conn, lib.type_id, on_delete)?;
+        stats.deleted = delete_missing_for_lib(db, lib.type_id, on_delete)?;
     }
     if finished {
-        db::meta_set(conn, &format!("full_done_{}", lib.type_id), "1")?;
-        db::meta_set(conn, &format!("full_next_page_{}", lib.type_id), "1")?;
-        db::meta_set(conn, &format!("full_scan_active_{}", lib.type_id), "0")?;
-        conn.execute("DELETE FROM full_seen WHERE lib_type=?1", [lib.type_id])?;
-        let wm: Option<Option<String>> = conn
+        db::meta_set(db, &format!("full_done_{}", lib.type_id), "1")?;
+        db::meta_set(db, &format!("full_next_page_{}", lib.type_id), "1")?;
+        db::meta_set(db, &format!("full_scan_active_{}", lib.type_id), "0")?;
+        db.lock()
+            .execute("DELETE FROM full_seen WHERE lib_type=?1", [lib.type_id])?;
+        let wm: Option<Option<String>> = db
+            .lock()
             .query_row(
                 "SELECT MAX(vod_time) FROM items WHERE type_id_1=?1",
                 [lib.type_id],
@@ -716,11 +726,11 @@ pub async fn sync_lib_full(
             )
             .ok();
         if let Some(Some(wm)) = wm {
-            db::meta_set(conn, &format!("watermark_{}", lib.type_id), &wm)?;
+            db::meta_set(db, &format!("watermark_{}", lib.type_id), &wm)?;
         }
         // 全量扫描结束后清掉旧的增量续跑状态
         for k in ["inc_resume_page_", "inc_resume_cutoff_", "inc_resume_max_"] {
-            let _ = db::meta_del(conn, &format!("{}{}", k, lib.type_id));
+            let _ = db::meta_del(db, &format!("{}{}", k, lib.type_id));
         }
     }
     Ok(stats)
@@ -729,14 +739,14 @@ pub async fn sync_lib_full(
 /// 一个库的增量同步：按水位线只拉新页，超 `SYNC_MAX_PAGES` 时保存续跑状态。
 pub async fn sync_lib_incremental(
     client: &SourceClient,
-    conn: &mut Connection,
+    db: &Db,
     lib: &crate::source::Library,
     cfg: &SourceConfig,
     opts: &SyncOptions,
 ) -> anyhow::Result<SyncStats> {
     let mut stats = SyncStats::default();
-    let watermark = db::meta_get(conn, &format!("watermark_{}", lib.type_id)).unwrap_or_default();
-    let resume_page = db::meta_get(conn, &format!("inc_resume_page_{}", lib.type_id))
+    let watermark = db::meta_get(db, &format!("watermark_{}", lib.type_id)).unwrap_or_default();
+    let resume_page = db::meta_get(db, &format!("inc_resume_page_{}", lib.type_id))
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
     let base_cutoff = if watermark.is_empty() {
@@ -747,13 +757,13 @@ pub async fn sync_lib_incremental(
             .unwrap_or(0)
     };
     let cutoff_ms = if resume_page > 0 {
-        db::meta_get(conn, &format!("inc_resume_cutoff_{}", lib.type_id))
+        db::meta_get(db, &format!("inc_resume_cutoff_{}", lib.type_id))
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0)
     } else {
         base_cutoff
     };
-    let mut max_seen = db::meta_get(conn, &format!("inc_resume_max_{}", lib.type_id))
+    let mut max_seen = db::meta_get(db, &format!("inc_resume_max_{}", lib.type_id))
         .unwrap_or_else(|| watermark.clone());
     let mut pg = if resume_page > 0 { resume_page } else { 1 };
     let mut fetched = 0usize;
@@ -775,7 +785,7 @@ pub async fn sync_lib_incremental(
         if list.is_empty() {
             break;
         }
-        let st = upsert_page(conn, &list, FirstSeenMode::Now, None, cfg)?;
+        let st = upsert_page(db, &list, FirstSeenMode::Now, None, cfg)?;
         stats.add(&st);
         stats.pages += 1;
         fetched += 1;
@@ -799,17 +809,17 @@ pub async fn sync_lib_incremental(
     }
     if hit_cap {
         db::meta_set(
-            conn,
+            db,
             &format!("inc_resume_page_{}", lib.type_id),
             &(pg + 1).to_string(),
         )?;
         db::meta_set(
-            conn,
+            db,
             &format!("inc_resume_cutoff_{}", lib.type_id),
             &cutoff_ms.to_string(),
         )?;
         db::meta_set(
-            conn,
+            db,
             &format!("inc_resume_max_{}", lib.type_id),
             if max_seen.is_empty() {
                 &watermark
@@ -819,10 +829,10 @@ pub async fn sync_lib_incremental(
         )?;
     } else {
         if !max_seen.is_empty() {
-            db::meta_set(conn, &format!("watermark_{}", lib.type_id), &max_seen)?;
+            db::meta_set(db, &format!("watermark_{}", lib.type_id), &max_seen)?;
         }
         for k in ["inc_resume_page_", "inc_resume_cutoff_", "inc_resume_max_"] {
-            let _ = db::meta_del(conn, &format!("{}{}", k, lib.type_id));
+            let _ = db::meta_del(db, &format!("{}{}", k, lib.type_id));
         }
     }
     Ok(stats)
@@ -832,12 +842,12 @@ pub async fn sync_lib_incremental(
 /// `after` 在收尾清理前调用（Node 版的 `scheduleTmdbIncremental` 位置）。
 pub async fn run_sync(
     client: &SourceClient,
-    conn: &mut Connection,
+    db: &Db,
     cfg: &SourceConfig,
     state: &mut SyncState,
     reason: &str,
     opts: &SyncOptions,
-    on_delete: &mut dyn FnMut(i64),
+    on_delete: &mut (dyn FnMut(i64) + Send),
     after: impl FnOnce(),
 ) -> Value {
     if state.running {
@@ -852,18 +862,18 @@ pub async fn run_sync(
     let mut errors: Vec<String> = Vec::new();
     let full_due = opts.full_interval_hours > 0
         && now_ms()
-            - db::meta_get(conn, "last_full_at")
+            - db::meta_get(db, "last_full_at")
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0)
             > opts.full_interval_hours * 3_600_000;
     for lib in &libs {
-        let complete = lib_complete(conn, lib.type_id);
-        let active = db::meta_get(conn, &format!("full_scan_active_{}", lib.type_id)).as_deref()
-            == Some("1");
+        let complete = lib_complete(db, lib.type_id);
+        let active =
+            db::meta_get(db, &format!("full_scan_active_{}", lib.type_id)).as_deref() == Some("1");
         let result = if !complete || full_due || active {
-            sync_lib_full(client, conn, lib, cfg, opts, on_delete).await
+            sync_lib_full(client, db, lib, cfg, opts, on_delete).await
         } else {
-            sync_lib_incremental(client, conn, lib, cfg, opts).await
+            sync_lib_incremental(client, db, lib, cfg, opts).await
         };
         match result {
             Ok(s) => {
@@ -891,57 +901,54 @@ pub async fn run_sync(
         out["error"] = Value::String(errors.join("；"));
     }
     if full_due
-        || (libs.iter().all(|l| lib_complete(conn, l.type_id))
-            && db::meta_get(conn, "last_full_at").is_none())
+        || (libs.iter().all(|l| lib_complete(db, l.type_id))
+            && db::meta_get(db, "last_full_at").is_none())
     {
-        let _ = db::meta_set(conn, "last_full_at", &now_ms().to_string());
+        let _ = db::meta_set(db, "last_full_at", &now_ms().to_string());
     }
     out["durationSec"] = Value::from(t0.elapsed().as_secs() as i64);
     if errors.len() < libs.len() {
-        let _ = db::meta_set(conn, "last_sync_at", &Local::now().to_rfc3339());
+        let _ = db::meta_set(db, "last_sync_at", &Local::now().to_rfc3339());
     }
-    let _ = db::meta_set(conn, "last_sync_stats", &out.to_string());
-    record_today_sync(conn, &total);
+    let _ = db::meta_set(db, "last_sync_stats", &out.to_string());
+    record_today_sync(db, &total);
     state.last_stats = Some(out.clone());
     state.last_finished_at = Some(Local::now().to_rfc3339());
     state.running = false;
     after();
-    let pruned = prune_detail_cache(conn, now_ms());
-    let _ = conn.execute("DELETE FROM sessions WHERE expires_at<=?1", [now_ms()]);
+    let pruned = prune_detail_cache(db, now_ms());
+    let _ = db
+        .lock()
+        .execute("DELETE FROM sessions WHERE expires_at<=?1", [now_ms()]);
     let _ = pruned;
     out
 }
 
 /// 面板用的同步状态。
-pub fn sync_status(
-    conn: &Connection,
-    cfg: &SourceConfig,
-    state: &SyncState,
-    opts: &SyncOptions,
-) -> Value {
+pub fn sync_status(db: &Db, cfg: &SourceConfig, state: &SyncState, opts: &SyncOptions) -> Value {
     let mut libraries = serde_json::Map::new();
     for lib in &cfg.libraries {
         libraries.insert(
             lib.name.clone(),
             serde_json::json!({
                 "type": lib.type_id,
-                "count": lib_count(conn, lib.type_id),
-                "fullSyncDone": lib_complete(conn, lib.type_id),
-                "nextPage": db::meta_get(conn, &format!("full_next_page_{}", lib.type_id))
+                "count": lib_count(db, lib.type_id),
+                "fullSyncDone": lib_complete(db, lib.type_id),
+                "nextPage": db::meta_get(db, &format!("full_next_page_{}", lib.type_id))
                     .and_then(|s| s.parse::<i64>().ok()).unwrap_or(1),
-                "pagecount": db::meta_get(conn, &format!("full_pagecount_{}", lib.type_id))
+                "pagecount": db::meta_get(db, &format!("full_pagecount_{}", lib.type_id))
                     .and_then(|s| s.parse::<i64>().ok()).filter(|p| *p > 0),
-                "watermark": db::meta_get(conn, &format!("watermark_{}", lib.type_id)),
+                "watermark": db::meta_get(db, &format!("watermark_{}", lib.type_id)),
             }),
         );
     }
     let mut last_stats = state.last_stats.clone();
     if last_stats.is_none() {
-        if let Some(raw) = db::meta_get(conn, "last_sync_stats") {
+        if let Some(raw) = db::meta_get(db, "last_sync_stats") {
             last_stats = serde_json::from_str(&raw).ok();
         }
     }
-    let today = today_sync_stats(conn);
+    let today = today_sync_stats(db);
     let interval_min: u64 = std::env::var("SYNC_INTERVAL_MIN")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -950,12 +957,12 @@ pub fn sync_status(
         "dbEnabled": true,
         "running": state.running,
         "startedAt": state.started_at,
-        "lastSyncAt": db::meta_get(conn, "last_sync_at"),
+        "lastSyncAt": db::meta_get(db, "last_sync_at"),
         "lastFinishedAt": state.last_finished_at,
         "intervalMin": interval_min,
         "overlapMin": opts.overlap_min,
         "maxPagesPerLibrary": opts.max_pages,
-        "totalItems": conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
+        "totalItems": db.lock().query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap_or(0),
         "today": { "date": today.date, "added": today.added, "updated": today.updated, "synced": today.synced() },
         "libraries": libraries,
         "lastStats": last_stats,
@@ -977,13 +984,10 @@ impl SharedState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::schema::migrate;
     use std::collections::HashMap;
 
-    fn mem_db() -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        migrate(&conn).unwrap();
-        conn
+    fn mem_db() -> Db {
+        Db::open_memory()
     }
 
     fn test_cfg() -> SourceConfig {
@@ -1037,20 +1041,23 @@ mod tests {
 
     #[test]
     fn prune_detail_cache_keeps_one_day() {
-        let conn = mem_db();
+        let db = mem_db();
         let now = now_ms();
-        conn.execute(
-            "INSERT INTO detail_cache(vod_id, json, fetched_at) VALUES(1, '{}', ?1)",
-            [now - 25 * 3600 * 1000],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO detail_cache(vod_id, json, fetched_at) VALUES(2, '{}', ?1)",
-            [now - 23 * 3600 * 1000],
-        )
-        .unwrap();
-        assert_eq!(prune_detail_cache(&conn, now), 1);
-        let n: i64 = conn
+        db.lock()
+            .execute(
+                "INSERT INTO detail_cache(vod_id, json, fetched_at) VALUES(1, '{}', ?1)",
+                [now - 25 * 3600 * 1000],
+            )
+            .unwrap();
+        db.lock()
+            .execute(
+                "INSERT INTO detail_cache(vod_id, json, fetched_at) VALUES(2, '{}', ?1)",
+                [now - 23 * 3600 * 1000],
+            )
+            .unwrap();
+        assert_eq!(prune_detail_cache(&db, now), 1);
+        let n: i64 = db
+            .lock()
             .query_row("SELECT COUNT(*) FROM detail_cache", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
@@ -1058,11 +1065,11 @@ mod tests {
 
     #[test]
     fn upsert_page_insert_update_unchanged_and_cantonese_skip() {
-        let mut conn = mem_db();
+        let db = mem_db();
         let cfg = test_cfg();
         // 插入两条
         let st = upsert_page(
-            &mut conn,
+            &db,
             &[
                 item(1, "片A", "2026-12-30 10:00:00"),
                 item(2, "片B", "2026-12-30 10:00:00"),
@@ -1074,7 +1081,8 @@ mod tests {
         .unwrap();
         assert_eq!((st.added, st.updated, st.unchanged), (2, 0, 0));
         // first_seen 取源站 vod_time_add（秒→毫秒）
-        let fs: i64 = conn
+        let fs: i64 = db
+            .lock()
             .query_row("SELECT first_seen_at FROM items WHERE vod_id=1", [], |r| {
                 r.get(0)
             })
@@ -1082,7 +1090,7 @@ mod tests {
         assert_eq!(fs, 1700000000 * 1000);
         // 原样再跑一次 → unchanged
         let st2 = upsert_page(
-            &mut conn,
+            &db,
             &[item(1, "片A", "2026-12-30 10:00:00")],
             FirstSeenMode::Source,
             None,
@@ -1091,13 +1099,14 @@ mod tests {
         .unwrap();
         assert_eq!((st2.added, st2.updated, st2.unchanged), (0, 0, 1));
         // 改 vod_time → updated，且 detail_cache 失效
-        conn.execute(
-            "INSERT INTO detail_cache(vod_id, json, fetched_at) VALUES(1, '{}', ?1)",
-            [now_ms()],
-        )
-        .unwrap();
+        db.lock()
+            .execute(
+                "INSERT INTO detail_cache(vod_id, json, fetched_at) VALUES(1, '{}', ?1)",
+                [now_ms()],
+            )
+            .unwrap();
         let st3 = upsert_page(
-            &mut conn,
+            &db,
             &[item(1, "片A", "2026-12-30 11:00:00")],
             FirstSeenMode::Source,
             None,
@@ -1105,7 +1114,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!((st3.added, st3.updated), (0, 1));
-        let n: i64 = conn
+        let n: i64 = db
+            .lock()
             .query_row(
                 "SELECT COUNT(*) FROM detail_cache WHERE vod_id=1",
                 [],
@@ -1116,11 +1126,11 @@ mod tests {
         // 粤语跳过
         let mut cant = item(3, "粤语片", "2026-12-30 10:00:00");
         cant["vod_lang"] = Value::String("粤语".to_string());
-        let st4 = upsert_page(&mut conn, &[cant], FirstSeenMode::Source, None, &cfg).unwrap();
+        let st4 = upsert_page(&db, &[cant], FirstSeenMode::Source, None, &cfg).unwrap();
         assert_eq!((st4.added, st4.skipped), (0, 1));
         // 增量模式新入库 first_seen 取当前时间（与源站时间无关）
         let st5 = upsert_page(
-            &mut conn,
+            &db,
             &[item(4, "片D", "2026-12-30 10:00:00")],
             FirstSeenMode::Now,
             None,
@@ -1128,7 +1138,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(st5.added, 1);
-        let fs4: i64 = conn
+        let fs4: i64 = db
+            .lock()
             .query_row("SELECT first_seen_at FROM items WHERE vod_id=4", [], |r| {
                 r.get(0)
             })
@@ -1136,7 +1147,7 @@ mod tests {
         assert!(fs4 > 1700000000 * 1000);
         // full_seen 记录
         let st6 = upsert_page(
-            &mut conn,
+            &db,
             &[item(5, "片E", "2026-12-30 10:00:00")],
             FirstSeenMode::Source,
             Some(1),
@@ -1144,7 +1155,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(st6.added, 1);
-        let seen: i64 = conn
+        let seen: i64 = db
+            .lock()
             .query_row(
                 "SELECT COUNT(*) FROM full_seen WHERE lib_type=1 AND vod_id=5",
                 [],
@@ -1156,10 +1168,10 @@ mod tests {
 
     #[test]
     fn delete_missing_removes_gone_items_and_cascades() {
-        let mut conn = mem_db();
+        let db = mem_db();
         let cfg = test_cfg();
         upsert_page(
-            &mut conn,
+            &db,
             &[
                 item(1, "留", "2026-12-30 10:00:00"),
                 item(2, "删", "2026-12-30 10:00:00"),
@@ -1170,36 +1182,42 @@ mod tests {
         )
         .unwrap();
         // 只把 1 记进 full_seen；2 没被见过 → 删
-        conn.execute("DELETE FROM full_seen WHERE vod_id=2", [])
+        db.lock()
+            .execute("DELETE FROM full_seen WHERE vod_id=2", [])
             .unwrap();
-        conn.execute(
+        db.lock().execute(
             "INSERT INTO tmdb_matches(vod_id,tmdb_id,media_type,season,source,title,year,matched_at) VALUES(2,1,'movie',0,'auto','',2024,0)",
             [],
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO detail_cache(vod_id, json, fetched_at) VALUES(2, '{}', 0)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO userdata(user_id, item_id, json) VALUES(1, 'czzy-vod-2', 'x')",
-            [],
-        )
-        .unwrap();
+        db.lock()
+            .execute(
+                "INSERT INTO detail_cache(vod_id, json, fetched_at) VALUES(2, '{}', 0)",
+                [],
+            )
+            .unwrap();
+        db.lock()
+            .execute(
+                "INSERT INTO userdata(user_id, item_id, json) VALUES(1, 'czzy-vod-2', 'x')",
+                [],
+            )
+            .unwrap();
         let mut deleted = Vec::new();
-        let n = delete_missing_for_lib(&mut conn, 1, &mut |id| deleted.push(id)).unwrap();
+        let n = delete_missing_for_lib(&db, 1, &mut |id| deleted.push(id)).unwrap();
         assert_eq!(n, 1);
         assert_eq!(deleted, vec![2]);
-        let left: i64 = conn
+        let left: i64 = db
+            .lock()
             .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 1);
-        let m: i64 = conn
+        let m: i64 = db
+            .lock()
             .query_row("SELECT COUNT(*) FROM tmdb_matches", [], |r| r.get(0))
             .unwrap();
         assert_eq!(m, 0);
-        let u: i64 = conn
+        let u: i64 = db
+            .lock()
             .query_row("SELECT COUNT(*) FROM userdata", [], |r| r.get(0))
             .unwrap();
         assert_eq!(u, 0);
@@ -1207,10 +1225,10 @@ mod tests {
 
     #[test]
     fn record_today_sync_accumulates_and_prunes_old_days() {
-        let mut conn = mem_db();
+        let db = mem_db();
         let cfg = test_cfg();
         upsert_page(
-            &mut conn,
+            &db,
             &[item(1, "片A", "2026-12-30 10:00:00")],
             FirstSeenMode::Now,
             None,
@@ -1219,7 +1237,7 @@ mod tests {
         .unwrap();
         // 7 天前的旧累计应被清掉
         db::meta_set(
-            &conn,
+            &db,
             &format!("sync_day_{}", today_key(7)),
             r#"{"added":9,"updated":0,"runs":1}"#,
         )
@@ -1229,23 +1247,23 @@ mod tests {
             updated: 3,
             ..Default::default()
         };
-        record_today_sync(&mut conn, &st);
-        let today = today_sync_stats(&conn);
+        record_today_sync(&db, &st);
+        let today = today_sync_stats(&db);
         // 第一次记录：added 用库里今天入库数打底（1）+ 本轮不重复加；updated 只加本轮 3
         assert_eq!(today.added, 1);
         assert_eq!(today.updated, 3);
         // 第二次：正常累计
         record_today_sync(
-            &mut conn,
+            &db,
             &SyncStats {
                 added: 5,
                 updated: 1,
                 ..Default::default()
             },
         );
-        let today2 = today_sync_stats(&conn);
+        let today2 = today_sync_stats(&db);
         assert_eq!((today2.added, today2.updated), (6, 4));
-        assert!(db::meta_get(&conn, &format!("sync_day_{}", today_key(7))).is_none());
+        assert!(db::meta_get(&db, &format!("sync_day_{}", today_key(7))).is_none());
     }
 
     /// 本地 mock 源站：按 pg 返回固定页，pagecount=2。
@@ -1283,7 +1301,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_sync_scans_pages_and_reconciles() {
-        let mut conn = mem_db();
+        let db = mem_db();
         let cfg = test_cfg();
         let lib = cfg.libraries[0].clone();
         let mut pages = HashMap::new();
@@ -1301,16 +1319,14 @@ mod tests {
             ..Default::default()
         };
         let mut deleted = Vec::new();
-        let st = sync_lib_full(&client, &mut conn, &lib, &cfg, &opts, &mut |id| {
-            deleted.push(id)
-        })
-        .await
-        .unwrap();
+        let st = sync_lib_full(&client, &db, &lib, &cfg, &opts, &mut |id| deleted.push(id))
+            .await
+            .unwrap();
         assert_eq!((st.added, st.pages), (3, 2));
-        assert_eq!(lib_count(&conn, 1), 3);
-        assert!(lib_complete(&conn, 1));
+        assert_eq!(lib_count(&db, 1), 3);
+        assert!(lib_complete(&db, 1));
         assert_eq!(
-            db::meta_get(&conn, "watermark_1").unwrap(),
+            db::meta_get(&db, "watermark_1").unwrap(),
             "2026-12-30 11:00:00"
         );
         // 第二轮全量：源站下架了片B → 对账删除（第 2 页给一条新片，避免空页触发 gap）
@@ -1325,24 +1341,22 @@ mod tests {
         pages2.insert(2, vec![item(4, "片D", "2026-12-30 12:00:00")]);
         let client2 = mock_source(pages2).await;
         // 强制重扫：清 full_done
-        db::meta_del(&mut conn, "full_done_1").unwrap();
-        let st2 = sync_lib_full(&client2, &mut conn, &lib, &cfg, &opts, &mut |id| {
-            deleted.push(id)
-        })
-        .await
-        .unwrap();
+        db::meta_del(&db, "full_done_1").unwrap();
+        let st2 = sync_lib_full(&client2, &db, &lib, &cfg, &opts, &mut |id| deleted.push(id))
+            .await
+            .unwrap();
         assert_eq!(st2.deleted, 1);
         assert_eq!(deleted, vec![2]);
-        assert_eq!(lib_count(&conn, 1), 3);
+        assert_eq!(lib_count(&db, 1), 3);
     }
 
     #[tokio::test]
     async fn incremental_sync_stops_at_watermark_and_caps() {
-        let mut conn = mem_db();
+        let db = mem_db();
         let cfg = test_cfg();
         let lib = cfg.libraries[0].clone();
         // 水位线 2026-12-30 10:30:00，回溯 60 分钟 → 截止 09:30
-        db::meta_set(&conn, "watermark_1", "2026-12-30 10:30:00").unwrap();
+        db::meta_set(&db, "watermark_1", "2026-12-30 10:30:00").unwrap();
         let mut pages = HashMap::new();
         pages.insert(
             1,
@@ -1354,14 +1368,14 @@ mod tests {
         pages.insert(2, vec![item(3, "更旧", "2026-12-29 10:00:00")]);
         let client = mock_source(pages).await;
         let opts = SyncOptions::default();
-        let st = sync_lib_incremental(&client, &mut conn, &lib, &cfg, &opts)
+        let st = sync_lib_incremental(&client, &db, &lib, &cfg, &opts)
             .await
             .unwrap();
         // 第 1 页最老一条 09:00 ≤ 截止 09:30 → 停，不拉第 2 页
         assert_eq!(st.pages, 1);
         assert_eq!(st.added, 2);
         assert_eq!(
-            db::meta_get(&conn, "watermark_1").unwrap(),
+            db::meta_get(&db, "watermark_1").unwrap(),
             "2026-12-30 11:00:00"
         );
         // 超页数上限：max_pages=1 时保存续跑状态
@@ -1373,16 +1387,16 @@ mod tests {
             max_pages: 1,
             ..Default::default()
         };
-        let st2 = sync_lib_incremental(&client2, &mut conn, &lib, &cfg, &opts2)
+        let st2 = sync_lib_incremental(&client2, &db, &lib, &cfg, &opts2)
             .await
             .unwrap();
         assert_eq!(st2.pages, 1);
-        assert_eq!(db::meta_get(&conn, "inc_resume_page_1").unwrap(), "2");
+        assert_eq!(db::meta_get(&db, "inc_resume_page_1").unwrap(), "2");
         // 续跑：从第 2 页继续，拉完后清掉续跑状态
-        let st3 = sync_lib_incremental(&client2, &mut conn, &lib, &cfg, &opts2)
+        let st3 = sync_lib_incremental(&client2, &db, &lib, &cfg, &opts2)
             .await
             .unwrap();
         assert_eq!(st3.added, 1);
-        assert!(db::meta_get(&conn, "inc_resume_page_1").is_none());
+        assert!(db::meta_get(&db, "inc_resume_page_1").is_none());
     }
 }

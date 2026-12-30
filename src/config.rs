@@ -5,8 +5,6 @@
 use std::env;
 use std::path::PathBuf;
 
-/// detail_cache 只留最近 1 天（Node 1.0.25 由 7 天改成 1 天）。
-pub const DETAIL_CACHE_KEEP_MS: u64 = 86_400_000;
 /// 起播详情缓存有效期（分钟），Node `PLAY_CACHE_MIN`，默认 10。
 pub const PLAY_CACHE_MIN_DEFAULT: u64 = 10;
 /// 详情缓存有效期（分钟），Node `DETAIL_CACHE_MIN`，默认 60。
@@ -34,6 +32,9 @@ pub struct Config {
     pub sync_interval_min: u64,
     pub play_cache_min: u64,
     pub detail_cache_min: u64,
+    /// 启动时自动建的播放账号（`EMBY_USERNAME` / `EMBY_PASSWORD`，未设不建）。
+    pub seed_username: String,
+    pub seed_password: String,
 }
 
 impl Config {
@@ -67,10 +68,12 @@ impl Config {
             data_dir: PathBuf::from(data_dir),
             panel_password: env::var("PANEL_PASSWORD").unwrap_or_default(),
             token_secret: env::var("TOKEN_SECRET").unwrap_or_default(),
-            server_name: env::var("SERVER_NAME").unwrap_or_else(|_| "FAKEMBY".to_string()),
+            server_name: env::var("SERVER_NAME").unwrap_or_else(|_| "czzy".to_string()),
             sync_interval_min: env_u64("SYNC_INTERVAL_MIN", SYNC_INTERVAL_MIN_DEFAULT).max(1),
             play_cache_min: env_u64("PLAY_CACHE_MIN", PLAY_CACHE_MIN_DEFAULT),
             detail_cache_min: env_u64("DETAIL_CACHE_MIN", DETAIL_CACHE_MIN_DEFAULT),
+            seed_username: env::var("EMBY_USERNAME").unwrap_or_default(),
+            seed_password: env::var("EMBY_PASSWORD").unwrap_or_default(),
         }
     }
 }

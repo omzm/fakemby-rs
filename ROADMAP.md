@@ -14,17 +14,21 @@ Rust 版与 Node 版共用同一 SQLite 库与同一面板前端，只换服务�
 
 ## 待移植（按依赖顺序）
 
-- [ ] `source`：MacCMS `videolist` 抓取、`episodesOf` / `isMovie` / `shareToPlay`
-- [ ] `tmdb`：`tmdbGet`（Bearer / `api_key`）、key 的 AES-256-GCM 存储、季年份缓存（404 → `None` 三态）
+- [x] `source`：MacCMS `videolist` 抓取、`episodesOf` / `isMovie` / `shareToPlay`
+- [x] `tmdb`：`tmdbGet`（Bearer / `api_key`）、key 的 AES-256-GCM 存储、季年份缓存（404 → `None` 三态）
 - [x] `matcher` 剩余：自动匹配编排（季存在性检查、剧集跨度兜底、别名表、缩短查询、按季分条目）
 - [x] `sync`：全量/增量、断点续跑、每日统计、`detail_cache` 1 天清理
-- [ ] `query`：列表查询、画质过滤谓词、FTS/LIKE 搜索
-- [ ] `emby`：`/Shows` / `/Seasons` / `/Episodes` / `/Items`、季聚合、综艺集号日期映射
-- [ ] `playback`：播放源解析、详情缓存、源站抖动退回旧缓存
-- [ ] `quality` 剩余：分片抓取、后台探测循环、屏蔽统计、手动放出来
-- [ ] `panel`：登录、状态、今日入库、匹配、画质开关、详情接口
-- [ ] `http` 剩余：Emby 路由、面板静态资源、gzip、cookie 鉴权
-- [ ] `updater`：检查更新、换二进制后重启
+- [x] `query`：列表查询、画质过滤谓词、FTS/LIKE 搜索
+- [x] `emby`：`/Shows` / `/Seasons` / `/Episodes` / `/Items`、季聚合、综艺集号日期映射
+- [x] `playback`：播放源解析、详情缓存、源站抖动退回旧缓存
+- [x] `quality` 剩余：分片抓取、后台探测循环、屏蔽统计、手动放出来
+- [x] `panel`：登录、状态、今日入库、匹配、画质开关、详情接口
+- [x] `http` 剩余：Emby 路由、面板静态资源、gzip、cookie 鉴权
+- [x] `updater`：检查更新、换二进制后重启
+- [x] 匹配器循环改单步：`step_full` / `step_incremental` / `step_retry_failed`，
+      后台任务逐行放锁，面板/Emby 不被全量扫描卡住（Node 版是整轮占住循环）
+- [x] `Db` 共享包装（`Arc<Mutex<Connection>>`）：HTTP 处理与后台任务共用，
+      每次只在同步的数据库操作期间持有，绝不跨 `await`
 
 ## 上线前必做
 
