@@ -46,21 +46,32 @@ fn write_detail_cache(db: &Db, vod_id: i64, vod: &Vod) {
 }
 
 async fn fetch_detail(client: &SourceClient, vod_id: i64) -> anyhow::Result<Vod> {
+    // Node 版 `vodDetailById`（05-tmdb-match.js:848）用的是 `ac=videolist&ids=`，
+    // 不是 `videodetail`：后者只返回 8 个字段、没有 `vod_play_url`，导致
+    // 剧集列表 0 集、电影详情无 MediaSources、起播 404“没有播放源”。
+    // 超时/重试也与 Node 版一致（10 秒、2 次）。
     let data = client
         .czzy(
             vec![
-                ("ac".to_string(), "videodetail".to_string()),
+                ("ac".to_string(), "videolist".to_string()),
                 ("ids".to_string(), vod_id.to_string()),
             ],
             Duration::ZERO,
-            DEFAULT_TIMEOUT,
-            DEFAULT_ATTEMPTS,
+            Duration::from_millis(10_000),
+            2,
         )
         .await?;
     let list = data["list"]
         .as_array()
         .ok_or_else(|| anyhow!("源站返回异常"))?;
-    let first = list.first().ok_or_else(|| anyhow!("源站无此条目"))?;
+    // Node 版按 vod_id 匹配（vod_id 可能是数字也可能是字符串）
+    let first = list
+        .iter()
+        .find(|v| {
+            v["vod_id"].as_i64() == Some(vod_id)
+                || v["vod_id"].as_str().and_then(|s| s.parse::<i64>().ok()) == Some(vod_id)
+        })
+        .ok_or_else(|| anyhow!("源站无此条目"))?;
     let vod: Vod =
         serde_json::from_value(first.clone()).map_err(|e| anyhow!("详情解析失败：{}", e))?;
     Ok(vod)
