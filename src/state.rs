@@ -16,6 +16,7 @@ use crate::query::CountCache;
 use crate::source::{SourceClient, SourceConfig};
 use crate::sync::{run_sync, SyncOptions, SyncState};
 use crate::users::UserStore;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,9 +32,19 @@ pub fn build_panel_html() -> String {
         .replacen("/*@JS@*/", JS, 1)
 }
 
+/// 面板日志条目：与 Node 版 `LOG_BUF` 同形 `{at, level, text}`，
+/// 前端 `panel.js loadLogs()` 只认这个形状（读 `d.items`，`at` 是毫秒时间戳，
+/// `level` 为 `log`/`warn`/`error`，`text` 最长 500 字）。
+#[derive(Clone, Serialize)]
+pub struct LogEntry {
+    pub at: i64,
+    pub level: &'static str,
+    pub text: String,
+}
+
 /// 日志环（面板 `/panel/api/logs` 取后 300 条；同时打到 stderr）。
 pub struct Logs {
-    inner: Mutex<VecDeque<String>>,
+    inner: Mutex<VecDeque<LogEntry>>,
 }
 
 impl Logs {
@@ -44,15 +55,26 @@ impl Logs {
     }
 
     pub fn push(&self, msg: String) {
+        self.push_level("log", msg);
+    }
+
+    pub fn push_level(&self, level: &'static str, msg: String) {
         eprintln!("{}", msg);
+        // 与 Node 版 `text.slice(0, 500)` 一致：只截断入库文本，控制台仍打全文
+        let text: String = msg.chars().take(500).collect();
+        let entry = LogEntry {
+            at: chrono::Local::now().timestamp_millis(),
+            level,
+            text,
+        };
         let mut q = self.inner.lock().unwrap();
-        q.push_back(msg);
-        while q.len() > 300 {
+        q.push_back(entry);
+        while q.len() > 500 {
             q.pop_front();
         }
     }
 
-    pub fn last(&self, n: usize) -> Vec<String> {
+    pub fn last(&self, n: usize) -> Vec<LogEntry> {
         let q = self.inner.lock().unwrap();
         q.iter()
             .rev()
@@ -313,4 +335,39 @@ pub fn sync_status_for_panel(state: &AppState) -> Value {
         "libraries": libraries,
         "lastStats": *state.sync_snapshot.last_stats.lock().unwrap(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logs_keep_node_shape() {
+        // 回归：面板日志必须是 Node 同款 `{at, level, text}` 条目，
+        // 否则前端 `loadLogs()` 读不到 `d.items`，一直显示“暂无日志”。
+        let logs = Logs::new();
+        logs.push("[sync] {\"reason\":\"startup\"}".to_string());
+        logs.push_level("error", "[sync] 电影 failed: boom".to_string());
+        let items = logs.last(300);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].level, "log");
+        assert_eq!(items[1].level, "error");
+        assert!(items[0].at > 0);
+        assert!(items[0].text.contains("[sync]"));
+        let v = serde_json::to_value(&items).unwrap();
+        assert!(v[0]["at"].is_i64());
+        assert_eq!(v[0]["level"], "log");
+        assert!(v[0]["text"].as_str().unwrap().contains("[sync]"));
+        assert_eq!(v[1]["level"], "error");
+        // 文本超 500 字截断（与 Node 版 text.slice(0, 500) 一致）
+        logs.push("x".repeat(600));
+        assert_eq!(logs.last(300).last().unwrap().text.chars().count(), 500);
+        // 环形缓冲只留最近 500 条（之前已有 3 条 + 600 条 = 603 条，丢最老的 103 条）
+        for i in 0..600 {
+            logs.push(format!("line {}", i));
+        }
+        let kept = logs.last(500);
+        assert_eq!(kept.len(), 500);
+        assert!(kept[0].text.contains("line 100"));
+    }
 }

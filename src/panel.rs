@@ -628,7 +628,10 @@ pub async fn poster(State(state): State<Arc<AppState>>, Path(vod_id): Path<i64>)
 // ---------------- 日志 / 版本 / 更新 ----------------
 
 pub async fn logs(State(state): State<Arc<AppState>>) -> ApiResult {
-    Ok(json_ok(json!({ "logs": state.logs.last(300) })))
+    // 与 Node 版 `13-panel-api.js` 同形：`{ items: [...] }`，条目为
+    // `{at, level, text}`；前端 `loadLogs()` 只读 `d.items`，之前返回
+    // `{ logs: [字符串] }`，前端读不到就一直显示“暂无日志”。
+    Ok(json_ok(json!({ "items": state.logs.last(300) })))
 }
 
 pub async fn version(
