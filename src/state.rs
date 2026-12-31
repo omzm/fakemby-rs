@@ -284,9 +284,10 @@ pub async fn quality_driver(state: Arc<AppState>) {
             &state.source_cfg.rewrite_rules,
             &mut probe,
             &state.probe_state,
+            &state.logs,
         )
         .await;
-        let probed = matches!(outcome, Ok(ProbeStep::Probed));
+        let probed = matches!(outcome, Ok(ProbeStep::Probed) | Ok(ProbeStep::Failed));
         if matches!(outcome, Ok(ProbeStep::Done) | Ok(ProbeStep::Stopped)) {
             probe.running = false;
         }

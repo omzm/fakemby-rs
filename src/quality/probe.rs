@@ -686,6 +686,11 @@ pub struct QualityProbe {
     pub error: String,
 }
 
+fn now_iso() -> String {
+    // Node 版 `new Date().toISOString()` 同形（UTC、毫秒、Z 结尾）
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 impl QualityProbe {
     pub fn from_db(db: &Db) -> Self {
         Self {
@@ -723,6 +728,8 @@ impl QualityProbe {
             let _ = db::meta_set(db, "quality_probe_cursor", "");
         }
         self.started = true;
+        self.started_at = now_iso();
+        self.finished_at = String::new();
         let _ = db::meta_set(db, "quality_probe_started", "1");
         Ok(true)
     }
@@ -754,10 +761,16 @@ pub enum ProbeStep {
     Skipped,
     /// 处理了一行（实测了，调用方 sleep `QUALITY_PROBE_DELAY_MS` 后继续）
     Probed,
+    /// 处理了一行但详情拉取失败：只记一条 warn 日志、不写库，
+    /// 游标照常推进（与 Node 版 runQualityProbe 的 try/catch 一致）。
+    /// 之前这里直接 `?` 抛错、游标不推进，驱动每 200ms 重试同一行，
+    /// 源站已下架的条目（详情接口返回空 list）会把整轮探测卡死。
+    Failed,
 }
 
 /// 后台探测单步：按游标取下一行（从新到旧），探完推进游标写库。
-/// 详情拉取失败时直接抛错、不记库，下次重探（与 Node 版一致）。
+/// 单条详情拉取失败时只记日志、不写库，游标照常推进，本轮能跑完
+/// （与 Node 版 runQualityProbe 的 per-item try/catch 一致）。
 pub async fn probe_step(
     db: &Db,
     source: &crate::source::SourceClient,
@@ -765,6 +778,7 @@ pub async fn probe_step(
     rules: &[RewriteRule],
     probe: &mut QualityProbe,
     probe_state: &ProbeState,
+    logs: &crate::state::Logs,
 ) -> Result<ProbeStep, String> {
     if probe.stop_requested {
         return Ok(ProbeStep::Stopped);
@@ -797,6 +811,7 @@ pub async fn probe_step(
     };
     let Some((vod_id, first_seen, name)) = row else {
         probe.done = true;
+        probe.finished_at = now_iso();
         let _ = db::meta_set(db, "quality_probe_done", "1");
         return Ok(ProbeStep::Done);
     };
@@ -805,15 +820,20 @@ pub async fn probe_step(
     let outcome = if quality_get(db, vod_id).is_some() {
         ProbeStep::Skipped
     } else {
-        let vod = crate::playback::vod_detail_by_id(db, source, vod_id, false, 0)
-            .await
-            .map_err(|e| e.to_string())?;
-        let (w, h) = probe_item_quality(&vod, rules, http, &probe_state.referer).await;
-        quality_upsert(db, vod_id, w, h);
-        if w > 0 && eff_width(w, h) < min_width(db) {
-            probe.low += 1;
+        match crate::playback::vod_detail_by_id(db, source, vod_id, false, 0).await {
+            Ok(vod) => {
+                let (w, h) = probe_item_quality(&vod, rules, http, &probe_state.referer).await;
+                quality_upsert(db, vod_id, w, h);
+                if w > 0 && eff_width(w, h) < min_width(db) {
+                    probe.low += 1;
+                }
+                ProbeStep::Probed
+            }
+            Err(e) => {
+                logs.push_level("warn", format!("[quality] probe failed #{}: {}", vod_id, e));
+                ProbeStep::Failed
+            }
         }
-        ProbeStep::Probed
     };
     let cursor = QualityCursor { first_seen, vod_id };
     probe.cursor = Some(cursor.clone());
@@ -823,4 +843,92 @@ pub async fn probe_step(
         &serde_json::to_string(&cursor).unwrap_or_default(),
     );
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+    use crate::source::SourceClient;
+    use crate::state::Logs;
+
+    fn insert_item(db: &Db, vod_id: i64, name: &str, first_seen: i64) {
+        let json = serde_json::json!({
+            "vod_id": vod_id, "vod_name": name, "type_id": 1, "type_id_1": 1,
+            "vod_time": "2026-12-30 10:00:00", "vod_time_add": 1700000000,
+            "vod_year": "2022", "vod_lang": "国语"
+        })
+        .to_string();
+        db.lock()
+            .execute(
+                "INSERT INTO items(vod_id,type_id,type_id_1,name,sub,year,vod_time,vod_time_add,first_seen_at,json,score,play_hash) \
+                 VALUES(?1,1,1,?2,'',2022,'2026-12-30 10:00:00',1700000000,?3,?4,NULL,'')",
+                rusqlite::params![vod_id, name, first_seen, json],
+            )
+            .unwrap();
+    }
+
+    /// 源站已下架的条目（详情接口返回空 list）不能把探测卡死：
+    /// 单条失败只记日志、游标照常推进，本轮能跑完（Node 版同款行为）。
+    /// 回归：2026-12-31 1 号机探测卡在 151305「猫侍：开端特别篇」，
+    /// 详情取不到、游标不推进，驱动每 200ms 重试同一行，done 永远 false。
+    #[tokio::test]
+    async fn probe_step_skips_failed_detail_and_advances_cursor() {
+        // 本地源站：详情永远返回空 list（条目已被下架）
+        let app = axum::Router::new().route(
+            "/api.php/provide/vod/",
+            axum::routing::get(|| async {
+                (axum::http::StatusCode::OK, r#"{"code":1,"list":[]}"#)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = SourceClient::new(
+            format!("http://127.0.0.1:{}/api.php/provide/vod/", port),
+            "http://127.0.0.1/".to_string(),
+        );
+        let http = reqwest::Client::new();
+        let db = Db::open_memory();
+        insert_item(&db, 100, "新片", 2000);
+        insert_item(&db, 99, "旧片", 1000);
+        let mut probe = QualityProbe::from_db(&db);
+        let probe_state = ProbeState::new("http://127.0.0.1/".to_string());
+        let logs = Logs::new();
+
+        // 第一行（新片）详情失败 → Failed，但游标推进到它
+        let out = probe_step(&db, &client, &http, &[], &mut probe, &probe_state, &logs)
+            .await
+            .unwrap();
+        assert!(matches!(out, ProbeStep::Failed));
+        assert_eq!(probe.cursor.as_ref().unwrap().vod_id, 100);
+        // 第二行（旧片）同样失败 → Failed，游标继续推进
+        let out = probe_step(&db, &client, &http, &[], &mut probe, &probe_state, &logs)
+            .await
+            .unwrap();
+        assert!(matches!(out, ProbeStep::Failed));
+        assert_eq!(probe.cursor.as_ref().unwrap().vod_id, 99);
+        // 再无行 → Done，本轮跑完
+        let out = probe_step(&db, &client, &http, &[], &mut probe, &probe_state, &logs)
+            .await
+            .unwrap();
+        assert!(matches!(out, ProbeStep::Done));
+        assert!(probe.done);
+        assert!(!probe.finished_at.is_empty());
+        // 两次失败都进了日志（面板系统页可见）
+        let entries = logs.last(10);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.text.contains("probe failed")));
+    }
+
+    /// start() 会写 startedAt（Node 版同款），跑完会写 finishedAt。
+    #[test]
+    fn probe_start_sets_started_at() {
+        let db = Db::open_memory();
+        let mut probe = QualityProbe::from_db(&db);
+        assert!(probe.started_at.is_empty());
+        assert!(probe.start(&db, true).unwrap());
+        assert!(!probe.started_at.is_empty());
+        assert!(probe.started_at.ends_with('Z'));
+    }
 }
