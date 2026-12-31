@@ -1012,7 +1012,13 @@ pub async fn quality_start(
             if started {
                 probe.running = true;
             }
-            Ok(json_ok(json!({ "started": started })))
+            // Node 版 13-panel-api.js: 启动 202、没启动 409，body 带 quality 快照
+            let body = json!({ "started": started, "quality": probe.status(&state.db) });
+            if started {
+                Ok((StatusCode::ACCEPTED, Json(body)).into_response())
+            } else {
+                Err((StatusCode::CONFLICT, Json(body)))
+            }
         }
         Err(e) => Err(err(StatusCode::BAD_REQUEST, &e)),
     }
@@ -1021,7 +1027,9 @@ pub async fn quality_start(
 pub async fn quality_stop(State(state): State<Arc<AppState>>) -> ApiResult {
     let mut probe = state.quality_probe.lock().await;
     probe.stop();
-    Ok(json_ok(json!({ "ok": true })))
+    Ok(json_ok(
+        json!({ "ok": true, "quality": probe.status(&state.db) }),
+    ))
 }
 
 pub async fn quality_min_width(
