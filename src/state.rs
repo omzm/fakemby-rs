@@ -269,12 +269,15 @@ pub async fn sync_driver(state: Arc<AppState>) {
     }
 }
 
-/// 画质探测驱动：单步跑、放锁，实测一行后 sleep 1.5 秒。
+/// 画质探测驱动：单步跑、放锁，实测/失败一行后 sleep 1.5 秒，
+/// 已探测的行直接跳过不睡（与 Node 版同款；之前每步都睡 200ms，
+/// 整库一轮要 ~5 小时，Node 是几分钟）。
 pub async fn quality_driver(state: Arc<AppState>) {
     loop {
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let mut probe = state.quality_probe.lock().await;
         if !probe.running {
+            drop(probe);
+            tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
         }
         let outcome = probe_step(
@@ -287,16 +290,19 @@ pub async fn quality_driver(state: Arc<AppState>) {
             &state.logs,
         )
         .await;
-        let probed = matches!(outcome, Ok(ProbeStep::Probed) | Ok(ProbeStep::Failed));
+        let slow = matches!(outcome, Ok(ProbeStep::Probed) | Ok(ProbeStep::Failed));
         if matches!(outcome, Ok(ProbeStep::Done) | Ok(ProbeStep::Stopped)) {
             probe.running = false;
         }
         drop(probe);
-        if probed {
+        if slow {
             tokio::time::sleep(Duration::from_millis(
                 crate::quality::probe::QUALITY_PROBE_DELAY_MS,
             ))
             .await;
+        } else if !matches!(outcome, Ok(ProbeStep::Skipped)) {
+            // 跑完/停止/出错：睡 200ms 再看，避免空转
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 }
